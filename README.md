@@ -249,7 +249,7 @@ instructions for its availability and configuration.
 
 ## Build the GTI manager
 
-The GTI implementation starts at `src/main.gti`. With a recent GTI toolchain and access to the official GTI package registry:
+The GTI implementation starts at `src/main.gti`. On Apple Silicon, build it on macOS 26 with the current tip toolchain. Its runtime uses floating-point conversion symbols from the macOS 26 system C++ library. With a recent GTI toolchain and access to the official GTI package registry:
 
 ```sh
 gti fetch
