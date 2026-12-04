@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 /* POSIX/libarchive mechanisms for the GTI policy in lib.gti. */
 #include "vendor/libarchive/archive.h"
 #include "vendor/libarchive/archive_entry.h"
