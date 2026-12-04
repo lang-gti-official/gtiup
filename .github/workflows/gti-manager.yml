@@ -27,8 +27,6 @@ jobs:
           echo "$HOME/.gtiup/bin" >> "$GITHUB_PATH"
           "$HOME/.gtiup/bin/gtiup" default tip
       - name: Fetch locked package versions
-        env:
-          GTI_REGISTRY_TOKEN: ${{ secrets.GTI_REGISTRY_TOKEN }}
         run: |
           gti fetch
           git diff --exit-code -- gti.lock
