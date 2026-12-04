@@ -1,0 +1,120 @@
+// Lower-risk presentation/helpers; critical policy is independently tested in Python.
+import std.testing;
+import std.testing.resources;
+import std.filesystem;
+import "../src/lib/lib.gti";
+import "../src/lib/manager.gti";
+namespace up = gtiup::lib;
+
+namespace gtiup_tests {
+  [[test("empty", "", "")]]
+  [[test("whitespace_only", " \t\r\n ", "")]]
+  [[test("internal_whitespace", " \t first  second\nthird \r\n", "first  second\nthird")]]
+  [[test("utf8", "  café 🦀  ", "café 🦀")]]
+  void trim(std::string_view input, std::string_view expected) {
+    auto actual = up::trim(std::string(input));
+    std::testing::check_string_eq(actual.view(), expected);
+  }
+  [[test("short", "0123456789abcdef0123456789abcdef01234567", false, "0123456")]]
+  [[test("verbose", "0123456789abcdef0123456789abcdef01234567", true, "0123456789abcdef0123456789abcdef01234567")]]
+  [[test("version", "0.6.0", false, "0.6.0")]]
+  void build_label(std::string_view input, bool verbose, std::string_view expected) {
+    auto identity = std::string(input);
+    auto actual = up::Manager::build_label(identity, verbose);
+    std::testing::check_string_eq(actual.view(), expected);
+    std::testing::check_string_eq(identity.view(), input);
+  }
+  [[test("absent", "0.6.0", "", "")]]
+  [[test("first", "", "0.6.0", " (GTI 0.6.0)")]]
+  [[test("unchanged", "0.6.0", "0.6.0", " (GTI 0.6.0)")]]
+  [[test("changed", "0.6.0", "0.7.0", " (GTI 0.6.0 -> 0.7.0)")]]
+  void version_note(std::string_view old_version, std::string_view new_version, std::string_view expected) {
+    auto before = std::string(old_version);
+    auto after = std::string(new_version);
+    auto actual = up::Manager::version_note(before, after);
+    std::testing::check_string_eq(actual.view(), expected);
+  }
+  [[test]] void contextual_error_message() {
+    auto error = up::errc::unsupported_top_level_key(std::string("unknown"));
+    auto actual = up::error_message(error);
+    std::testing::check_string_eq(actual.view(), "unsupported top-level key: unknown");
+  }
+
+  expected<int, up::manager_errc> converted_message(std::string_view key) {
+    expected<int, up::errc> result = unexpected(
+      up::errc::unsupported_top_level_key(std::string(key)));
+    return ?std::move(result);
+  }
+  [[test("empty", "", "unsupported top-level key: ")]]
+  [[test("plain", "unknown", "unsupported top-level key: unknown")]]
+  [[test("utf8", "café", "unsupported top-level key: café")]]
+  void automatic_error_message(std::string_view key, std::string_view expected) {
+    auto result = converted_message(key);
+    std::testing::check(!result.has_value());
+    auto message = up::error_message(result.error());
+    std::testing::check_string_eq(message.view(), expected);
+  }
+  expected<int, up::manager_errc> converted_success() {
+    expected<int, up::errc> result = 42;
+    return ?std::move(result);
+  }
+  [[test]] void automatic_success() {
+    auto result = converted_success();
+    std::testing::check(result.has_value());
+    std::testing::check(result.value() == 42);
+  }
+  expected<void, up::manager_errc> converted_filesystem_error() {
+    expected<void, std::filesystem::errc> result = unexpected(
+      std::filesystem::errc::not_found);
+    ?std::move(result);
+    return;
+  }
+  [[test]] void automatic_void_error() {
+    auto result = converted_filesystem_error();
+    std::testing::check(!result.has_value());
+    auto message = up::error_message(result.error());
+    std::testing::check_string_eq(message.view(), "no such file or directory");
+  }
+
+  // Fixtures exercise GTI resource ergonomics, not the independent migration gate.
+  [[test("empty", "", "")]]
+  [[test("version_line", "  0.6.0\n", "0.6.0")]]
+  [[test("utf8", " café 🦀\n", "café 🦀")]]
+  void file_text(std::string_view input, std::string_view expected) {
+    auto directory = std::testing::temporary_directory::create().expect("create fixture");
+    auto path = directory.path() / "display text";
+    std::testing::write_file(path, input).expect("write fixture");
+    auto contents = up::read(path).expect("read display text");
+    auto actual = up::trim(std::move(contents));
+    std::testing::check_string_eq(actual.view(), expected);
+  }
+  [[test("version_line", "  0.6.0\n", "0.6.0")]]
+  [[test("literal_metacharacters", " $(false); café\n", "$(false); café")]]
+  void captured_text(std::string_view input, std::string_view expected) {
+    auto directory = std::testing::temporary_directory::create().expect("create fixture");
+    auto path = directory.path() / "display text";
+    std::testing::write_file(path, input).expect("write fixture");
+    mut auto command = std::testing::subprocess("/bin/cat");
+    command.arg("display text");
+    command.working_directory(directory.path());
+    command.timeout_ms(uint64_t(2000));
+    command.output_limit(uint64_t(4096));
+    auto result = command.run().expect("capture fixture text");
+    std::testing::check(result.success());
+    std::testing::check_string_eq(result.stderr_text(), "");
+    auto actual = up::trim(std::string(result.stdout_text()));
+    std::testing::check_string_eq(actual.view(), expected);
+  }
+  [[test]] void fixture_cleanup() {
+    mut std::filesystem::path previous{};
+    {
+      auto directory = std::testing::temporary_directory::create().expect("create fixture");
+      previous = directory.path().clone();
+      auto path = directory.path() / "temporary";
+      std::testing::write_file(path, "gone after scope").expect("write fixture");
+      auto actual = std::testing::read_file(path).expect("read fixture");
+      std::testing::check_string_eq(actual.view(), "gone after scope");
+    }
+    std::testing::check(!std::filesystem::exists(previous).expect("query cleanup"));
+  }
+}

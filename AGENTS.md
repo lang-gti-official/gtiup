@@ -1,10 +1,10 @@
 # gtiup contribution guidance
 
-This is the standalone C++ GTI toolchain manager, not the GTI compiler repository.
+This is the standalone GTI toolchain manager, not the GTI compiler repository.
 Canonical repository: https://github.com/lang-gti-official/gtiup.
 
 Use a task branch and PR after initial repository bootstrap. Preserve unrelated
-work. Validate with this repository's CMake/CTest and platform CI; never invoke
+work. Build the GTI manager and run its helper and independent CLI tests when changing GTI sources. Validate the C++ bootstrap with CMake/CTest when it changes; never invoke
 the GTI compiler build, compiler test suite or compiler merge queue for manager
 changes. User authorization is required for installing into their real environment.
 Temporary test homes and fixtures are appropriate validation.

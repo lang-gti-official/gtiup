@@ -1,0 +1,66 @@
+name: GTI manager tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  manager:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+          - runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev libcurl4-openssl-dev
+      - name: Install the published tip compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) platform=linux-x64 ;;
+            macOS) platform=darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          archive="gti-tip-$platform.tar.gz"
+          prefix="$RUNNER_TEMP/gti-tip"
+          mkdir -p "$prefix"
+          cd "$RUNNER_TEMP"
+          for asset in "$archive" "$archive.sha256" BUILD_ID; do
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+              "https://github.com/lang-gti-official/gti/releases/download/tip/$asset" -o "$asset"
+          done
+          read -r digest filename < "$archive.sha256"
+          [[ "$filename" == "$archive" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          shasum -a 256 -c "$archive.sha256"
+          tar -xzf "$archive" -C "$prefix"
+          cmp BUILD_ID "$prefix/share/gti/BUILD_ID"
+          "$prefix/bin/gti" --version
+          cat BUILD_ID
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Restore locked packages offline
+        run: |
+          export GTI_PACKAGE_CACHE="$RUNNER_TEMP/gtiup-packages"
+          echo "GTI_PACKAGE_CACHE=$GTI_PACKAGE_CACHE" >> "$GITHUB_ENV"
+          cp -R vendor/registry "$GTI_PACKAGE_CACHE"
+          gti fetch --offline
+          git diff --exit-code -- gti.lock
+      - name: Build the production manager
+        run: gti build gtiup --release --offline --locked --verbose
+      - name: Test the manager
+        run: |
+          gti test helper-tests --release --offline --locked
+          gti build gtiup-test --release --offline --locked --verbose
+          binary=$(find build/gti/release -type f -name gtiup-test)
+          python3 tests/test_critical.py --binary "$binary"
+      - name: Check the production entry point
+        run: |
+          binary=$(find build/gti/release -type f -name gtiup)
+          "$binary" --version
+          "$binary" --help | grep -F 'CHANNEL [lsp]'

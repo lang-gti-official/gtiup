@@ -1,0 +1,68 @@
+export module exec_path;
+
+import std.filesystem;
+import std.string;
+
+extern "C" {
+  c_string gti_executable_path();
+  c_string gti_mkdtemp(c_string pattern);
+}
+
+export extern "C" {
+  c_string manager_error_text(c_int code);
+  c_int manager_lock_open(c_string path);
+  c_int flock(c_int fd, c_int operation);
+  c_int manager_lock_exclusive(c_int fd);
+  c_int manager_staged_open(c_string path);
+  c_long manager_write_retry(c_int fd, const uint8_t* buffer, c_size_t count);
+  // Returned text is valid until the next hash on this thread; copy immediately.
+  c_string manager_sha256_file(c_string path, c_int * status);
+
+}
+
+export expected<std::filesystem::path, std::filesystem::errc> executable_path() {
+  unsafe {
+    auto raw = gti_executable_path();
+    if (raw == nullptr) {
+      return unexpected(std::filesystem::errc::io_error);
+    }
+    auto copied = std::string::try_from_c_string(raw);
+    if (!copied) {
+      return unexpected(std::filesystem::errc::out_of_memory);
+    }
+    return std::filesystem::path(copied.value().view());
+  }
+}
+
+export expected<std::string, std::filesystem::errc> mkdtemp(std::string& pattern) {
+  unsafe {
+    auto raw = gti_mkdtemp(pattern.c_string());
+    if (raw == nullptr) {
+      return unexpected(std::filesystem::errc::io_error);
+    }
+
+    auto copied = std::string::try_from_c_string(raw);
+    if (!copied) {
+      return unexpected(std::filesystem::errc::out_of_memory);
+    }
+
+    return std::move(copied).value();
+  }
+}
+
+// Native handles are owned by ArchiveReader and are never shared or copied.
+export extern "C" {
+  int64_t manager_archive_open(c_string path);
+  void manager_archive_close(int64_t handle);
+  c_int manager_archive_next(int64_t handle);
+  c_string manager_archive_name(int64_t handle);
+  c_string manager_archive_link(int64_t handle);
+  c_int manager_archive_kind(int64_t handle);
+  int64_t manager_archive_size(int64_t handle);
+  c_int manager_archive_write(int64_t handle, c_string path);
+  c_string manager_probe_version(c_string path, c_int* error);
+}
+
+export extern "C" {
+  c_int manager_exec(c_string path, const uint8_t* words, c_size_t size);
+}

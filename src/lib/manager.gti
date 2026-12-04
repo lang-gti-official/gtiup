@@ -1,0 +1,1181 @@
+export module gtiup.lib.manager;
+import std;
+import std.json;
+import libc;
+import std.environment;
+import gtiup.lib;
+import gtiup.lib.downloads;
+import gtiup.lib.temp;
+import gtiup.version;
+import std.format;
+import std.charconv;
+import gtiup.lib.lock;
+
+namespace fs = std::filesystem;
+
+export namespace gtiup::lib {
+  enum manager_errc {
+    detail(std::string message),
+    installable_failed,
+    invalid_linked_name,
+    lock_failure,
+    env_home_not_set,
+    env_gtiup_home_not_set,
+    env_not_set,
+    filesystem_error,
+    unreadable_settings,
+    invalid_settings,
+    json_encoding_failure,
+    atomic_write_failure,
+    selection_failed,
+    project_selection_failed,
+    no_linked_toolchain,
+    no_default_toolchain,
+    wrong_tool_selection,
+    preview_selected,
+    toolchain_not_installed,
+    linked_prefix_missing,
+    missing_tool_bin,
+    not_an_executable,
+    invalid_metadata,
+    read_failure,
+    download_failure,
+    invalid_checksum,
+    invalid_component,
+    identity_mismatch,
+    unsafe_path,
+    incompatible_lsp,
+    linked_update,
+    pagination_limit,
+    lsp_downgrade,
+    activation_exists,
+    update_failed,
+    rollback_failed,
+    endpoint_configuration,
+    default_in_use,
+  };
+
+  std::string error_message(manager_errc& error) {
+    switch (error) {
+    case manager_errc::detail(auto& message):
+      return message.clone();
+    case manager_errc::installable_failed:
+      return "invalid release selection";
+    case manager_errc::invalid_linked_name:
+      return "invalid linked toolchain name; use a non-reserved name beginning with a letter";
+    case manager_errc::lock_failure:
+      return "cannot lock manager";
+    case manager_errc::env_home_not_set:
+      return "HOME or GTIUP_HOME must be set";
+    case manager_errc::env_gtiup_home_not_set:
+      return "HOME or GTIUP_HOME must be set";
+    case manager_errc::env_not_set:
+      return "cannot read environment";
+    case manager_errc::filesystem_error:
+      return "filesystem operation failed";
+    case manager_errc::unreadable_settings:
+      return "cannot read or parse gtiup settings";
+    case manager_errc::invalid_settings:
+      return "invalid gtiup settings";
+    case manager_errc::json_encoding_failure:
+      return "cannot encode settings JSON";
+    case manager_errc::atomic_write_failure:
+      return "cannot write settings";
+    case manager_errc::selection_failed:
+      return "invalid toolchain selection";
+    case manager_errc::project_selection_failed:
+      return "invalid project toolchain file";
+    case manager_errc::no_linked_toolchain:
+      return "no linked toolchain with this name; register it with gtiup link NAME PREFIX";
+    case manager_errc::no_default_toolchain:
+      return "no default toolchain; run gtiup default nightly (or select beta/stable explicitly)";
+    case manager_errc::wrong_tool_selection:
+      return "tool must be gti or gti_lsp";
+    case manager_errc::preview_selected:
+      return "preview is retired and not installed; select nightly instead";
+    case manager_errc::toolchain_not_installed:
+      return "toolchain is not installed; run gtiup install CHANNEL";
+    case manager_errc::linked_prefix_missing:
+      return "linked toolchain prefix is missing";
+    case manager_errc::missing_tool_bin:
+      return "toolchain executable missing";
+    case manager_errc::not_an_executable:
+      return "toolchain executable is not executable or escapes its prefix";
+    case manager_errc::invalid_metadata:
+      return "invalid release metadata";
+    case manager_errc::read_failure:
+      return "cannot read metadata";
+    case manager_errc::download_failure:
+      return "download failed";
+    case manager_errc::invalid_checksum:
+      return "archive checksum mismatch";
+    case manager_errc::invalid_component:
+      return "unexpected or invalid component contents";
+    case manager_errc::identity_mismatch:
+      return "release identity mismatch";
+    case manager_errc::unsafe_path:
+      return "unsafe path or symbolic link; refusing to overwrite";
+    case manager_errc::incompatible_lsp:
+      return "this toolchain is incompatible with independent LSP updates; update the complete toolchain";
+    case manager_errc::linked_update:
+      return "linked toolchains are never updated by gtiup; rebuild the linked prefix instead";
+    case manager_errc::pagination_limit:
+      return "release pagination limit exceeded";
+    case manager_errc::lsp_downgrade:
+      return "published LSP is older than or diverges from the installed toolchain; keeping the current LSP";
+    case manager_errc::activation_exists:
+      return "LSP activation directory already exists; run gtiup gc before retrying";
+    case manager_errc::update_failed:
+      return "self update failed";
+    case manager_errc::rollback_failed:
+      return "self update failed and rollback was incomplete; recovery files have been retained";
+    case manager_errc::endpoint_configuration:
+      return "test server must be loopback (http://127.0.0.1:PORT)";
+    case manager_errc::default_in_use:
+      return "select another default before unlinking";
+    }
+  }
+
+  concept described_error<E> = requires(E& error) {
+    { error_message(error) } -> std::string;
+  };
+
+  // Plain propagation preserves the source error's message. Call sites that
+  // add operation/path context still use checked or an explicit mapping.
+  for <E> concept std::from<manager_errc, E> requires described_error<E> {
+    manager_errc from(E error) {
+      return manager_errc::detail(error_message(error));
+    }
+  };
+
+  class Manager {
+    // Explicit context is separate from the plain std::from conversion.
+    static expected<T, manager_errc> checked<T, E>(expected<T, E> result, manager_errc code = manager_errc::filesystem_error) requires described_error<E> {
+      return std::move(result).transform_error([code = std::move(code)](E error) -> manager_errc {
+        auto context = error_message(code);
+        auto message = error_message(error);
+        return manager_errc::detail(std::format("{}: {}", context, message));
+      });
+    }
+
+    static expected<std::string, manager_errc> text_field(std::json::value& object, std::string_view key) {
+      if (!object.is_object() || !object.contains(key) || !object.at(key).is_string()) {
+        return unexpected(manager_errc::detail(std::format("invalid release metadata field: {}", key)));
+      }
+      return object.at(key).as_string().clone();
+    }
+
+    static expected<std::string, manager_errc> optional_text_field(std::json::value& object, std::string_view key) {
+      if (!object.is_object()) {
+        return unexpected(manager_errc::detail(std::format("invalid release metadata field: {}", key)));
+      }
+      if (!object.contains(key)) {
+        return std::string("");
+      }
+      return text_field(object, key);
+    }
+
+    static expected<bool, manager_errc> bool_field(std::json::value& object, std::string_view key) {
+      if (!object.is_object() || !object.contains(key) || !object.at(key).is_bool()) {
+        return unexpected(manager_errc::detail(std::format("invalid release metadata field: {}", key)));
+      }
+      return object.at(key).as_bool();
+    }
+
+    static expected<uint64_t, manager_errc> number_field(std::json::value& object, std::string_view key) {
+      if (!object.is_object() || !object.contains(key)) {
+        return unexpected(manager_errc::detail(std::format("invalid release metadata field: {}", key)));
+      }
+      auto& value = object.at(key);
+      if (value.type() == std::json::value_kind::unsigned_integer) {
+        return value.as_uint64();
+      }
+      if (value.type() == std::json::value_kind::signed_integer && value.as_int64() >= int64_t(0)) {
+        return uint64_t(value.as_int64());
+      }
+      return unexpected(manager_errc::detail(std::format("invalid release metadata field: {}", key)));
+    }
+
+    static bool matches(std::string& text, std::string_view pattern) {
+      auto expression = std::regex(pattern);
+      return expression.matches(text.view());
+    }
+
+    static expected<std::string, manager_errc> read_text(fs::path& path, uint64_t limit = uint64_t(8 * 1024 * 1024)) {
+      return read(path, limit).transform_error([&path](read_error error) -> manager_errc {
+        return manager_errc::detail(std::format("{}: {}", path.view(), error_message(error)));
+      });
+    }
+
+    static expected<std::json::value, manager_errc> read_document(fs::path& path, uint64_t limit = uint64_t(4096)) {
+      auto text = ?read_text(path, limit);
+      return checked(std::json::decode<std::json::value>(text.view()), manager_errc::invalid_metadata);
+    }
+
+    expected<std::json::value, manager_errc> document(std::string& address) {
+      return ?release_document(address, urls.test);
+    }
+
+    expected<void, manager_errc> fetch(std::string& address, fs::path& target, uint64_t limit, std::string_view label = "") {
+      auto url = ?checked(std::http::url::parse(address.view()), manager_errc::invalid_metadata);
+      ?download(url, target, limit, urls.test, label).transform_error([&address, &target](DownloadError error) -> manager_errc {
+        return manager_errc::detail(std::format("download failed: {} -> {}: {}", address, target.view(), error_message(error)));
+      });
+      return;
+    }
+
+    static expected<void, manager_errc> write_document(fs::path& path, std::json::value& value) {
+      mut auto text = ?checked(std::json::encode_pretty(value, uint8_t(2)), manager_errc::json_encoding_failure);
+      text.append("\n");
+      ?checked<void, AtomicWriteError>(atomic_write(path, text), manager_errc::atomic_write_failure);
+      return;
+    }
+
+    static bool whitespace(char c) {
+      return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    }
+
+    // A checksum file must contain exactly a digest and the requested filename.
+    static expected<std::string, manager_errc> checksum(fs::path& path, std::string& asset, bool allow_star) {
+      auto line = ?read_text(path, uint64_t(4096));
+      mut std::size_t i = std::size_t(0);
+      while (i < line.size() && whitespace(line[i])) {
+        ++i;
+      }
+      auto begin = i;
+      while (i < line.size() && !whitespace(line[i])) {
+        ++i;
+      }
+      auto digest = line.substr(begin, i - begin);
+      while (i < line.size() && whitespace(line[i])) {
+        ++i;
+      }
+      if (allow_star && i < line.size() && line[i] == '*') {
+        ++i;
+      }
+      auto name_begin = i;
+      while (i < line.size() && !whitespace(line[i])) {
+        ++i;
+      }
+      auto name = line.substr(name_begin, i - name_begin);
+      while (i < line.size() && whitespace(line[i])) {
+        ++i;
+      }
+      if (!matches(digest, "^[0-9a-f]{64}$") || name != asset || i != line.size()) {
+        return unexpected(manager_errc::invalid_checksum);
+      }
+      return std::move(digest);
+    }
+
+    static expected<void, manager_errc> executable_file(fs::path& path) {
+      if (!(?fs::is_regular_file(path))) {
+        return unexpected(manager_errc::not_an_executable);
+      }
+      auto text = path.string();
+      if (libc::access(text.c_string(), libc::X_OK) != 0) {
+        return unexpected(manager_errc::not_an_executable);
+      }
+      return;
+    }
+
+    static expected<void, manager_errc> make_executable(fs::path& path) {
+      auto text = path.string();
+      if (libc::chmod(text.c_string(), 493) != 0) {
+        return unexpected(manager_errc::filesystem_error);
+      } // 0755
+      return;
+    }
+
+    static bool directory_name(std::string& name) {
+      return !name.empty() && name != "." && name != ".." && name.find("/") == std::string::npos && name.find("\\") == std::string::npos;
+    }
+
+    // Use GTI's nonrecursive directory stream; never follow component symlinks.
+    static expected<void, manager_errc> validate_component(fs::path& root, fs::path& directory) {
+      auto entries = ?fs::directory_entries(directory);
+      for (auto& entry : entries) {
+        if (?fs::is_symlink(entry)) {
+          return unexpected(manager_errc::invalid_component);
+        }
+        if (?fs::is_directory(entry)) {
+          ?validate_component(root, entry);
+          continue;
+        }
+        if (!(?fs::is_regular_file(entry))) {
+          return unexpected(manager_errc::invalid_component);
+        }
+        auto root_text = root.string();
+        auto entry_text = entry.string();
+        auto prefix = std::format("{}/", root_text);
+        if (!entry_text.starts_with(prefix.view())) {
+          return unexpected(manager_errc::invalid_component);
+        }
+        auto relative = entry_text.substr(prefix.size());
+        if (relative != "bin/gti_lsp" && relative != "share/gti/LSP_COMPONENT.json" && !relative.starts_with("share/licenses/gti/")) {
+          return unexpected(manager_errc::invalid_component);
+        }
+      }
+      return;
+    }
+
+    // Preserve compiler/parser/stdlib inodes while replacing only the LSP.
+    static expected<void, manager_errc> clone_prefix(fs::path& root, fs::path& from, fs::path& to) {
+      ?fs::create_directories(to);
+      auto entries = ?fs::directory_entries(from);
+      for (auto& entry : entries) {
+        auto destination = to / entry.filename();
+        if (?fs::is_symlink(entry)) {
+          auto resolved = ?fs::canonical(entry);
+          if (!contains(root, resolved)) {
+            return unexpected(manager_errc::invalid_component);
+          }
+          auto link = ?fs::read_symlink(entry);
+          ?fs::create_symlink(link, destination);
+        } else if (?fs::is_directory(entry)) {
+          ?clone_prefix(root, entry, destination);
+        } else if (?fs::is_regular_file(entry)) {
+          ?fs::create_hard_link(entry, destination);
+        } else {
+          return unexpected(manager_errc::invalid_component);
+        }
+      }
+      return;
+    }
+
+    static expected<void, manager_errc> update_failure(std::string_view step) {
+#ifdef GTIUP_TESTING
+      auto configured = ?checked(env("GTIUP_TEST_UPDATE_FAILURE"), manager_errc::env_not_set);
+      if (configured && configured.value().view() == step) {
+        return unexpected(manager_errc::update_failed);
+      }
+#endif
+      return;
+    }
+
+    std::json::object fresh_state() {
+      mut std::json::object s{};
+      s.set("schema", std::json::value(int64_t(1)));
+      s.set("default", std::json::value()); // null
+      s.set("toolchains", std::json::value::object());
+      return std::move(s);
+    }
+
+    bool valid_state(std::json::object& s) {
+      if (!s.contains("schema") || !s.contains("toolchains") || !s.contains("default")) {
+        return false;
+      }
+      auto& schema = s.at("schema");
+      if (schema.type() != std::json::value_kind::signed_integer || schema.as_int64() != int64_t(1)) {
+        return false;
+      }
+      if (!s.at("toolchains").is_object()) {
+        return false;
+      }
+      for (auto& entry : s.at("toolchains").as_object()) {
+        if (!entry.second.is_object()) {
+          return false;
+        }
+        if (entry.second.contains("linked") && !entry.second.at("linked").is_string()) {
+          return false;
+        }
+      }
+      auto& selected = s.at("default");
+      return selected.is_null() || selected.is_string();
+    }
+
+  public:
+    mut fs::path home{};
+    mut Endpoints urls{};
+    Manager() {}
+
+    static expected<Manager, manager_errc> Create() {
+      mut Manager manager{};
+      manager.urls = ?Endpoints::Create();
+      auto configured = ?env("GTIUP_HOME").transform_error([](std::environment::errc error) -> manager_errc {
+        return manager_errc::env_home_not_set;
+      });
+
+      if (!configured || configured.value().empty()) {
+        auto base = ?env("HOME").transform_error([](std::environment::errc error) -> manager_errc {
+          return manager_errc::env_gtiup_home_not_set;
+        });
+
+        if (!base || base.value().empty()) {
+          return unexpected(manager_errc::env_home_not_set);
+        }
+        manager.home = fs::path(base.value().view()) / fs::path(".gtiup");
+      } else {
+        manager.home = fs::path(configured.value().view());
+      }
+      auto abs_path = ?fs::absolute(manager.home);
+      manager.home = abs_path.lexically_normal();
+      return std::move(manager);
+    }
+
+    expected<std::json::object, manager_errc> state() {
+      auto p = home / fs::path("settings.json");
+      auto present = ?fs::exists(p);
+
+      if (!present) {
+        return fresh_state();
+      }
+
+      auto text = ?read(p).transform_error([&p](read_error error) -> manager_errc {
+        return manager_errc::detail(std::format("{}: {}", p.view(), error_message(error)));
+      });
+      auto settings = ?std::json::decode<std::json::object>(text.view()).transform_error([&p](std::json::error failure) -> manager_errc {
+        return manager_errc::detail(std::format("{}: invalid gtiup settings: {}", p.view(), error_message(failure)));
+      });
+      if (!valid_state(settings)) {
+        return unexpected(manager_errc::invalid_settings);
+      }
+      return std::move(settings);
+    }
+
+    [[discardable]] expected<void, manager_errc> save(std::json::object& s) {
+      mut auto encode_pretty = ?std::json::encode_pretty(s, uint8_t(2));
+      encode_pretty.append("\n");
+      ?atomic_write(home / fs::path("settings.json"), encode_pretty);
+      return;
+    }
+
+    expected<std::string, manager_errc> selected() {
+      auto toolchain_override = ?env("GTIUP_TOOLCHAIN").transform_error([](std::environment::errc) -> manager_errc {
+        return manager_errc::env_not_set;
+      });
+
+      if (toolchain_override && !toolchain_override.value().empty()) {
+        return ?selection(toolchain_override.value());
+      }
+
+      auto project = [&this](fs::path& file, bool legacy) -> expected<std::string, manager_errc> {
+        auto name = ?project_selection(file, legacy).transform_error([&file](errc error) -> manager_errc {
+          return manager_errc::detail(std::format("{}: {}", file.view(), error_message(error)));
+        });
+        auto toolchain_state = ?this.state();
+        if (linked_name(name) && !toolchain_state.at("toolchains").contains(name)) {
+          return unexpected(manager_errc::detail(std::format("{}: no linked toolchain named {}; register one with gtiup link {} PREFIX", file.view(), name, name)));
+        }
+        return std::move(name);
+      };
+
+      for (mut auto p = ?fs::current_path();; p = p.parent_path()) {
+        auto legacy_file = p / fs::path("gti-toolchain");
+        if (?fs::exists(legacy_file)) return project(legacy_file, true);
+
+        auto config_file = p / fs::path("gti-toolchain.toml");
+        if (?fs::exists(config_file)) return project(config_file, false);
+
+        if (p == p.root_path()) break;
+      }
+
+      auto s = ?state();
+      if (s.at("default").is_null()) {
+        return unexpected(manager_errc::no_default_toolchain);
+      }
+      return ?selection(s.at("default").as_string());
+    }
+
+    expected<fs::path, manager_errc> which(std::string& tool, mut std::string channel = std::string("")) {
+      if (tool != "gti" && tool != "gti_lsp") {
+        return unexpected(manager_errc::wrong_tool_selection);
+      }
+
+      channel = channel.empty() ? ?selected() : ?selection(channel);
+
+      auto s = ?state();
+      if (!s.at("toolchains").contains(channel)) {
+        if (channel == "preview") {
+          return unexpected(manager_errc::preview_selected);
+        }
+
+        if (linked_name(channel)) {
+          return unexpected(manager_errc::detail(std::format("no linked toolchain named {}; register one with gtiup link {} PREFIX", channel, channel)));
+        }
+
+        return unexpected(manager_errc::detail(std::format("{} is not installed; run gtiup install {}", channel, channel)));
+      }
+
+      auto& record = s.at("toolchains").at(channel);
+      if (record.contains("linked")) {
+        auto prefix = fs::path(record.at("linked").as_string().view());
+        return linked_tool(prefix, tool, channel);
+      }
+      auto directory = ?text_field(record, "directory");
+      if (!directory_name(directory)) {
+        return unexpected(manager_errc::invalid_settings);
+      }
+      auto prefix = home / fs::path("toolchains") / fs::path(directory.view());
+      if (?fs::is_symlink(prefix)) {
+        return unexpected(manager_errc::unsafe_path);
+      }
+      auto store_root = ?fs::canonical(home / fs::path("toolchains"));
+      auto resolved = ?fs::canonical(prefix);
+      if (!contains(store_root, resolved)) {
+        return unexpected(manager_errc::detail(std::format("toolchain path escapes store: {}", resolved.view())));
+      }
+      return linked_tool(resolved, tool, channel);
+    }
+
+    [[discardable]] static expected<fs::path, manager_errc> linked_tool(fs::path& prefix, std::string& tool, std::string& name) {
+      auto directory = ?fs::is_directory(prefix);
+      if (!directory) {
+        return unexpected(manager_errc::detail(std::format("linked toolchain {} prefix is missing: {}", name, prefix.view())));
+      }
+
+      auto root = ?fs::canonical(prefix);
+      auto path = root / fs::path("bin") / fs::path(tool.view());
+      auto present = ?fs::exists(path);
+      if (!present) {
+        return unexpected(manager_errc::detail(std::format("linked toolchain {} has no bin/{} in {}", name, tool, root.view())));
+      }
+
+      auto binary = ?fs::canonical(path);
+      if (!contains(root, binary)) {
+        return unexpected(manager_errc::not_an_executable);
+      }
+      auto regular = ?fs::is_regular_file(binary);
+      if (!regular) {
+        return unexpected(manager_errc::not_an_executable);
+      }
+      auto binary_text = binary.string();
+      if (libc::access(binary_text.c_string(), libc::X_OK) != 0) {
+        return unexpected(manager_errc::not_an_executable);
+      }
+      return std::move(binary);
+    }
+
+    expected<void, manager_errc> link(std::string& name, std::string& requested) {
+      if (!linked_name(name)) {
+        return unexpected(manager_errc::invalid_linked_name);
+      }
+
+      auto absolute = ?fs::absolute(requested.view());
+      mut auto prefix = absolute.lexically_normal();
+      if (prefix.filename().empty()) {
+        prefix = prefix.parent_path();
+      }
+      std::string compiler = "gti";
+      auto checked_compiler = ?linked_tool(prefix, compiler, name);
+
+      auto lsp_path = prefix / fs::path("bin/gti_lsp");
+      mut auto has_lsp = ?fs::exists(lsp_path);
+      // A dangling symlink still names an LSP that must fail validation.
+      if (!has_lsp) {
+        has_lsp = ?fs::is_symlink(lsp_path);
+      }
+      if (has_lsp) {
+        std::string lsp = "gti_lsp";
+        auto checked_lsp = ?linked_tool(prefix, lsp, name);
+      }
+
+      // Keep the lock alive across the entire read-modify-write operation.
+      auto lock = ?Lock::Create(home);
+      mut auto s = ?state();
+      mut std::string previous{};
+      if (s.at("toolchains").contains(name)) {
+        if (!s.at("toolchains").at(name).is_object()) {
+          return unexpected(manager_errc::invalid_settings);
+        }
+        if (s.at("toolchains").at(name).contains("linked")) {
+          if (!s.at("toolchains").at(name).at("linked").is_string()) {
+            return unexpected(manager_errc::invalid_settings);
+          }
+          previous = s.at("toolchains").at(name).at("linked").as_string().clone();
+        }
+      }
+      mut std::json::object record{};
+      record.set("linked", std::json::value(prefix.string()));
+      s.at_mut("toolchains").set(name.view(), std::json::value(std::move(record)));
+      ?save(s);
+
+      auto prefix_text = prefix.string();
+      std::print("Linked ");
+      std::print(name.view());
+      std::print(": ");
+      std::print(prefix_text.view());
+      if (!previous.empty() && previous != prefix_text) {
+        std::print(" (was ");
+        std::print(previous.view());
+        std::print(")");
+      }
+      std::print("\n");
+      return;
+    }
+
+    expected<void, manager_errc> unlink(std::string& name) {
+      auto lock = ?Lock::Create(home);
+
+      mut auto s = ?state();
+      if (!s.at("toolchains").contains(name) || !s.at("toolchains").at(name).contains("linked")) {
+        return unexpected(manager_errc::detail(std::format("no linked toolchain named {}; use gtiup link NAME PREFIX", name)));
+      }
+
+      if (s.at("default").is_string() && s.at("default").as_string() == name) {
+        return unexpected(manager_errc::default_in_use);
+      }
+
+      auto prefix = s.at("toolchains").at(name).at("linked").as_string().clone();
+      s.at_mut("toolchains").as_object_mut().erase(name.view());
+      ?save(s);
+      std::println("Unlinked {}; {} is unchanged", name, prefix);
+      return;
+    }
+
+    // A short, readable name for an installed build: a rolling channel's
+    // commit is abbreviated (in full with --verbose); a versioned release is
+    // its version.
+    static std::string build_label(std::string& identity, bool full = false) {
+      return std::regex_match(identity.view(), std::regex("^[0-9a-f]{40}$")) && !full ? identity.substr(0, 7) : identity.clone();
+    }
+
+    static std::string version_note(std::string& before, std::string& after) {
+      if (after.empty()) {
+        return "";
+      }
+
+      mut std::string result = " (GTI ";
+      if (!before.empty() && before != after) {
+        result.append(before.view());
+        result.append(" -> ");
+      }
+      result.append(after.view());
+      result.append(")");
+      return result;
+    }
+
+    // The compiler repository's web URL, for a link to the commits between two
+    // rolling builds; empty for any other (test) endpoint.
+    std::string compare_url(std::string& from, std::string& to) {
+      auto downloads = urls.downloads.string();
+      std::string_view suffix = "/releases/download/";
+
+      if (!downloads.starts_with("https://github.com/") || downloads.size() <= suffix.size() || !downloads.ends_with(suffix)) {
+        return "";
+      }
+
+      mut auto result = downloads.substr(0, downloads.size() - suffix.size());
+
+      result.append("/compare/");
+      result.append(from.view());
+      result.append("...");
+      result.append(to.view());
+      return result;
+    }
+
+    expected<void, manager_errc> install(std::string& requested, bool set_default = false, bool verbose = false) {
+      auto channel = ?installable(requested);
+      status(std::format("Checking {} release...", channel));
+      auto lock = ?checked(Lock::Create(home), manager_errc::lock_failure);
+      auto rel = ?release(channel.clone(), urls);
+      mut std::json::value previous{};
+      {
+        auto current = ?state();
+        if (current.at("toolchains").contains(channel) && current.at("toolchains").at(channel).contains("sha256")) {
+          previous = current.at("toolchains").at(channel).clone();
+        }
+      }
+      auto asset = std::format("{}-{}.tar.gz", rel.stem, host());
+      auto store = home / fs::path("toolchains");
+      ?fs::create_directories(store);
+      auto tmp = ?checked(Temp::Create(store));
+      auto base = std::format("{}{}/", urls.downloads.string(), rel.tag);
+      auto checksum_path = tmp.path / fs::path("checksum");
+      ?fetch(std::format("{}{}.sha256", base, asset), checksum_path, uint64_t(4096));
+      auto expected_digest = ?checksum(checksum_path, asset, true);
+      if (!previous.is_null()) {
+        auto old_digest = ?text_field(previous, "sha256");
+        auto old_tag = ?text_field(previous, "tag");
+        auto old_directory = ?text_field(previous, "directory");
+        if (!directory_name(old_directory)) {
+          return unexpected(manager_errc::invalid_settings);
+        }
+        auto installed = store / fs::path(old_directory.view());
+        if (old_digest == expected_digest && old_tag == rel.tag && !previous.contains("lsp") && (?fs::is_directory(installed)) && !(?fs::is_symlink(installed))) {
+          if (set_default) {
+            mut auto s = ?state();
+            s.set("default", std::json::value(channel.clone()));
+            ?save(s);
+          }
+          auto identity = ?optional_text_field(previous, "identity");
+          auto version = ?optional_text_field(previous, "version");
+          std::println("{} is already up to date: {}{}", channel, build_label(identity, verbose), version_note(std::string(""), version));
+          return;
+        }
+      }
+      auto package = tmp.path / fs::path(asset.view());
+      auto label = std::format("{} ({})", channel, host());
+      ?fetch(std::format("{}{}", base, asset), package, uint64_t(1024 * 1024 * 1024), label.view());
+      status(std::string("Verifying archive checksum..."));
+      auto digest = ?checked(sha256(package), manager_errc::read_failure);
+      if (digest != expected_digest) {
+        return unexpected(manager_errc::invalid_checksum);
+      }
+      auto staged = tmp.path / fs::path("stage");
+      ?fs::create_directories(staged);
+      status(std::format("Extracting {}...", channel));
+      // Project helper contract: checked, path-safe extraction returning expected<void, E>.
+      ?checked<void, extract_error>(extract(package, staged), manager_errc::invalid_component);
+      status(std::string("Verifying toolchain identity..."));
+      ?executable_file(staged / fs::path("bin/gti"));
+      ?executable_file(staged / fs::path("bin/gti_lsp"));
+      auto packaged_version = trim(?read_text(staged / fs::path("share/gti/VERSION"), uint64_t(256)));
+      if (!matches(packaged_version, "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")) {
+        return unexpected(manager_errc::detail(std::string("invalid packaged VERSION")));
+      }
+      mut auto identity = rel.version.clone();
+      if (rolling(rel.tag)) {
+        auto build_id = tmp.path / fs::path("BUILD_ID");
+        ?fetch(std::format("{}BUILD_ID", base), build_id, uint64_t(128));
+        identity = trim(?read_text(build_id, uint64_t(128)));
+        auto embedded = trim(?read_text(staged / fs::path("share/gti/BUILD_ID"), uint64_t(128)));
+        if (!matches(identity, "^[0-9a-f]{40}$") || embedded != identity) {
+          return unexpected(manager_errc::detail(std::format("{} changed during download; retry", rel.tag)));
+        }
+      } else if (packaged_version != rel.version) {
+        return unexpected(manager_errc::detail(std::string("archive version mismatch")));
+      }
+      auto directory = std::format("{}-{}", rel.tag, digest);
+      status(std::format("Activating {}...", channel));
+      auto target = store / fs::path(directory.view());
+      if (?fs::is_symlink(target)) {
+        return unexpected(manager_errc::detail(std::format("toolchain directory must not be a symlink: {}", target.view())));
+      }
+      if (!(?fs::exists(target))) {
+        ?fs::rename(staged, target);
+      }
+      mut auto s = ?state();
+      mut auto record = std::json::value::object();
+      record.set("directory", std::json::value(directory.clone()));
+      record.set("tag", std::json::value(rel.tag.clone()));
+      record.set("identity", std::json::value(identity.clone()));
+      record.set("version", std::json::value(packaged_version.clone()));
+      record.set("sha256", std::json::value(digest.clone()));
+      s.at_mut("toolchains").set(channel.view(), std::move(record));
+      if (set_default) {
+        s.set("default", std::json::value(channel.clone()));
+      }
+      ?save(s);
+      mut std::string before{};
+      mut std::string before_version{};
+      if (!previous.is_null()) {
+        before = ?optional_text_field(previous, "identity");
+        before_version = ?optional_text_field(previous, "version");
+      }
+      if (before.empty()) {
+        std::println("Installed {}: {}{}", channel, build_label(identity, verbose), version_note(std::string(""), packaged_version));
+      } else if (before == identity) {
+        auto reason = previous.contains("lsp") ? "bundled LSP restored" : "same build";
+        std::println("Reinstalled {}: {}{} ({})", channel, build_label(identity, verbose), version_note(before_version, packaged_version), reason);
+      } else {
+        std::println("Updated {}: {} -> {}{}", channel, build_label(before, verbose), build_label(identity, verbose), version_note(before_version, packaged_version));
+        if (rolling(rel.tag) && matches(before, "^[0-9a-f]{40}$")) {
+          auto comparison = compare_url(before, identity);
+          if (!comparison.empty()) {
+            std::println("Changes: {}", comparison);
+          }
+        }
+      }
+      return;
+    }
+
+    expected<void, manager_errc> update_lsp(mut std::string channel) {
+      if (channel.empty()) {
+        channel = ?selected();
+      } else {
+        channel = ?selection(channel);
+      }
+      status(std::format("Checking compatible LSP releases for {}...", channel));
+      auto lock = ?checked(Lock::Create(home), manager_errc::lock_failure);
+      mut auto s = ?state();
+      if (!s.at("toolchains").contains(channel)) {
+        return unexpected(manager_errc::detail(std::format("{} is not installed; run gtiup install {}", channel, channel)));
+      }
+      // Work on an owned record; publish it back only after activation succeeds.
+      mut auto record = s.at("toolchains").at(channel).clone();
+      if (record.contains("linked")) {
+        return unexpected(manager_errc::detail(std::format("{} is a linked toolchain; gtiup never updates it. Rebuild its prefix instead", channel)));
+      }
+      auto base = (?which(std::string("gti"), channel.clone())).parent_path().parent_path();
+      auto compatibility_file = base / fs::path("share/gti/LSP_COMPATIBILITY.json");
+      if (!(?fs::is_regular_file(compatibility_file))) {
+        return unexpected(manager_errc::detail(std::format("this toolchain predates independent LSP updates; run gtiup update {}", channel)));
+      }
+      auto contract = ?read_document(compatibility_file);
+      auto compatibility = ?text_field(contract, "compatibility");
+      if ((?number_field(contract, "schema")) != uint64_t(1) || !matches(compatibility, "^[0-9a-f]{64}$")) {
+        return unexpected(manager_errc::incompatible_lsp);
+      }
+      auto compiler_tag = ?text_field(record, "tag");
+      if (!rolling(compiler_tag)) {
+        auto checked_release = ?release(compiler_tag.clone(), urls);
+      }
+      auto prefix = std::format("lsp-{}-", compatibility);
+      mut std::json::value newest{};
+      mut uint64_t newest_run = uint64_t(0);
+      for (mut int page = 1;; ++page) {
+        if (page > 100) {
+          return unexpected(manager_errc::pagination_limit);
+        }
+        auto batch = ?document(std::format("{}/releases?per_page=100&page={}", urls.api.string(), page));
+        if (!batch.is_array()) {
+          return unexpected(manager_errc::detail(std::string("invalid release list")));
+        }
+        for (auto& candidate : batch.as_array()) {
+          auto tag = ?text_field(candidate, "tag_name");
+          if ((?bool_field(candidate, "draft")) || !(?bool_field(candidate, "prerelease")) || !tag.starts_with(prefix.view())) {
+            continue;
+          }
+          auto suffix = tag.substr(prefix.size());
+          if (!matches(suffix, "^[1-9][0-9]{0,19}$")) {
+            return unexpected(manager_errc::detail(std::string("invalid LSP release ordering")));
+          }
+          mut uint64_t run = uint64_t(0);
+          auto parsed = std::from_chars(suffix.view(), run);
+          if (parsed.ec != std::parse_errc::none || parsed.position != suffix.size()) {
+            return unexpected(manager_errc::detail(std::string("invalid LSP release ordering")));
+          }
+          if (run > newest_run) {
+            newest_run = run;
+            newest = candidate.clone();
+          }
+        }
+        if (batch.as_array().size() < std::size_t(100)) {
+          break;
+        }
+      }
+      if (newest.is_null()) {
+        std::println("No compatible LSP update is published for {}", channel);
+        return;
+      }
+      if (record.contains("lsp")) {
+        auto installed_compatibility = ?text_field(record.at("lsp"), "compatibility");
+        if (installed_compatibility == compatibility && (?number_field(record.at("lsp"), "run_id")) >= newest_run) {
+          std::println("LSP for {} is already up to date", channel);
+          return;
+        }
+      }
+      auto tag = ?text_field(newest, "tag_name");
+      auto url = std::format("{}{}/", urls.downloads.string(), tag);
+      auto manifest = ?document(std::format("{}lsp.json", url));
+      auto source = ?text_field(manifest, "source");
+      auto attempt = ?number_field(manifest, "attempt");
+      if ((?number_field(manifest, "schema")) != uint64_t(1) || (?text_field(manifest, "kind")) != "gti-lsp" || (?text_field(manifest, "compatibility")) != compatibility || !matches(source, "^[0-9a-f]{40}$") || (?text_field(newest, "target_commitish")) != source || (?number_field(manifest, "run_id")) != newest_run || attempt == uint64_t(0)) {
+        return unexpected(manager_errc::identity_mismatch);
+      }
+      mut std::string installed_source{};
+      if (record.contains("lsp")) {
+        installed_source = ?text_field(record.at("lsp"), "source");
+      } else {
+        installed_source = trim(?read_text(base / fs::path("share/gti/LSP_SOURCE"), uint64_t(128)));
+      }
+      if (!matches(installed_source, "^[0-9a-f]{40}$")) {
+        return unexpected(manager_errc::detail(std::string("installed LSP source identity is unavailable; update the complete toolchain")));
+      }
+      if (installed_source != source) {
+        auto comparison = ?document(std::format("{}/compare/{}...{}", urls.api.string(), installed_source, source));
+        auto relation = ?text_field(comparison, "status");
+        if (relation != "ahead" && relation != "identical") {
+          return unexpected(manager_errc::lsp_downgrade);
+        }
+      }
+      auto platform = host();
+      auto asset = std::format("gti-lsp-{}.tar.gz", platform);
+      if (!manifest.contains("platforms") || !manifest.at("platforms").is_object() || !manifest.at("platforms").contains(platform)) {
+        return unexpected(manager_errc::invalid_metadata);
+      }
+      auto& item = manifest.at("platforms").at(platform);
+      auto digest = ?text_field(item, "sha256");
+      if ((?text_field(item, "asset")) != asset || !matches(digest, "^[0-9a-f]{64}$")) {
+        return unexpected(manager_errc::identity_mismatch);
+      }
+      auto tmp = ?checked(Temp::Create(home / fs::path("toolchains")));
+      auto package = tmp.path / fs::path(asset.view());
+      auto label = std::format("LSP for {}", channel);
+      ?fetch(std::format("{}{}", url, asset), package, uint64_t(1024 * 1024 * 1024), label.view());
+      status(std::string("Verifying compatible LSP archive..."));
+      if ((?checked(sha256(package), manager_errc::read_failure)) != digest) {
+        return unexpected(manager_errc::invalid_checksum);
+      }
+      auto component = tmp.path / fs::path("component");
+      ?fs::create_directories(component);
+      ?checked<void, extract_error>(extract(package, component), manager_errc::invalid_component);
+      auto binary = component / fs::path("bin/gti_lsp");
+      auto identity_file = component / fs::path("share/gti/LSP_COMPONENT.json");
+      mut auto identity = std::json::value::object();
+      identity.set("schema", std::json::value(int64_t(1)));
+      identity.set("kind", std::json::value(std::string("gti-lsp")));
+      identity.set("compatibility", std::json::value(compatibility.clone()));
+      identity.set("source", std::json::value(source.clone()));
+      identity.set("run_id", std::json::value(newest_run));
+      identity.set("attempt", std::json::value(attempt));
+      identity.set("platform", std::json::value(platform.clone()));
+      ?validate_component(component, component);
+      ?executable_file(binary);
+      auto embedded = ?read_document(identity_file);
+      // Compare typed fields, accepting either JSON integer representation.
+      if (!embedded.is_object() || embedded.as_object().size() != std::size_t(7) || (?number_field(embedded, "schema")) != uint64_t(1) || (?text_field(embedded, "kind")) != "gti-lsp" || (?text_field(embedded, "compatibility")) != compatibility || (?text_field(embedded, "source")) != source || (?number_field(embedded, "run_id")) != newest_run || (?number_field(embedded, "attempt")) != attempt || (?text_field(embedded, "platform")) != platform) {
+        return unexpected(manager_errc::identity_mismatch);
+      }
+      status(std::format("Activating compatible LSP for {}...", channel));
+      auto staged = tmp.path / fs::path("stage");
+      ?clone_prefix(base, base, staged);
+      ?fs::remove(staged / fs::path("bin/gti_lsp"));
+      ?fs::rename(binary, staged / fs::path("bin/gti_lsp"));
+      ?write_document(staged / fs::path("share/gti/LSP_COMPONENT.json"), identity);
+      auto activation = tmp.path / fs::path("activation");
+      auto activation_text = std::format("{}\n{}", base.filename().string(), digest);
+      ?checked<void, AtomicWriteError>(atomic_write(activation, activation_text), manager_errc::atomic_write_failure);
+      auto activation_digest = ?checked(sha256(activation), manager_errc::read_failure);
+      auto directory = std::format("{}-{}", compiler_tag, activation_digest);
+      auto target = home / fs::path("toolchains") / fs::path(directory.view());
+      if ((?fs::exists(target)) || (?fs::is_symlink(target))) {
+        return unexpected(manager_errc::activation_exists);
+      }
+      ?fs::rename(staged, target);
+      record.set("directory", std::json::value(directory.clone()));
+      identity.set("sha256", std::json::value(digest.clone()));
+      identity.set("tag", std::json::value(tag.clone()));
+      record.set("lsp", std::move(identity));
+      s.at_mut("toolchains").set(channel.view(), std::move(record));
+      ?save(s);
+      std::println("Updated LSP for {}: {}", channel, source);
+      return;
+    }
+
+    expected<void, manager_errc> self_update() {
+      status(std::string("Checking for gtiup updates..."));
+#if target.os == "linux"
+      mut auto running = (?fs::read_symlink("/proc/self/exe")).string();
+      std::string deleted = " (deleted)";
+      if (running.ends_with(deleted.view())) {
+        running = running.substr(std::size_t(0), running.size() - deleted.size());
+      }
+      auto self = ?fs::weakly_canonical(running.view());
+#else
+      auto self = ?checked(executable());
+#endif
+      auto lock = ?checked(Lock::Create(home), manager_errc::lock_failure);
+      auto bin = home / fs::path("bin");
+      auto destination = bin / fs::path("gtiup");
+      auto record = home / fs::path("manager.json");
+      if ((?fs::is_symlink(bin)) || (?fs::is_symlink(destination)) || !(?fs::is_regular_file(destination)) || (?fs::canonical(destination)) != self || (?fs::is_symlink(record))) {
+        return unexpected(manager_errc::detail(std::format("self update requires the installed gtiup in {}; refusing symlink or unrecorded manager paths", bin.view())));
+      }
+      auto metadata = ?read_document(record);
+      auto installed_digest = ?checked(sha256(destination), manager_errc::read_failure);
+      if ((?number_field(metadata, "schema")) != uint64_t(1) || (?text_field(metadata, "sha256")) != installed_digest) {
+        return unexpected(manager_errc::detail(std::string("installed gtiup is not the recorded manager; refusing update")));
+      }
+      auto current = ?text_field(metadata, "version");
+      auto current_tag = std::format("v{}", current);
+      std::string_view stable_pattern = "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$";
+      if (!matches(current_tag, stable_pattern)) {
+        return unexpected(manager_errc::detail(std::string("invalid installed manager version")));
+      }
+      auto latest = ?document(std::format("{}/releases/latest", urls.manager_api.string()));
+      auto tag = ?text_field(latest, "tag_name");
+      if ((?bool_field(latest, "draft")) || (?bool_field(latest, "prerelease")) || !matches(tag, stable_pattern)) {
+        return unexpected(manager_errc::detail(std::string("invalid stable manager release")));
+      }
+      auto latest_key = ?version_key(tag);
+      auto current_key = ?version_key(current);
+      mut bool newer = false;
+      for (mut std::size_t i = std::size_t(0); i < std::size_t(4); ++i) {
+        if (latest_key[i] != current_key[i]) {
+          newer = latest_key[i] > current_key[i];
+          break;
+        }
+      }
+      if (!newer) {
+        std::println("gtiup {} is already up to date", current);
+        return;
+      }
+      auto version = tag.substr(std::size_t(1));
+      auto asset = std::format("gtiup-{}", host());
+      auto base = std::format("{}{}/", urls.manager_downloads.string(), tag);
+      mut auto tmp = ?checked(Temp::Create(bin));
+      auto checksum_path = tmp.path / fs::path("checksum");
+      ?fetch(std::format("{}{}.sha256", base, asset), checksum_path, uint64_t(4096));
+      auto digest = ?checksum(checksum_path, asset, false);
+      auto candidate = tmp.path / fs::path("gtiup");
+      auto label = std::format("gtiup {} ({})", version, host());
+      ?fetch(std::format("{}{}", base, asset), candidate, uint64_t(64 * 1024 * 1024), label.view());
+      status(std::string("Verifying gtiup checksum and version..."));
+      if ((?checked(sha256(candidate), manager_errc::read_failure)) != digest) {
+        return unexpected(manager_errc::detail(std::string("manager checksum mismatch")));
+      }
+      auto staged_license = tmp.path / fs::path("licenses");
+      ?fetch(std::format("{}{}.licenses.txt", base, asset), staged_license, uint64_t(4 * 1024 * 1024));
+      if (trim(?read_text(staged_license)).empty()) {
+        return unexpected(manager_errc::detail(std::string("manager license notice is empty")));
+      }
+      ?make_executable(candidate);
+      // Project helper contract: run only this verified candidate with --version,
+      // returning expected<string, E>; do not invoke it through a shell.
+      auto reported_version = ?checked(manager_version(candidate), manager_errc::identity_mismatch);
+      if (reported_version != std::format("gtiup {}", version)) {
+        return unexpected(manager_errc::detail(std::format("downloaded manager version does not match release {}", tag)));
+      }
+      auto share = home / fs::path("share");
+      auto notices = share / fs::path("gtiup");
+      auto license = notices / fs::path("licenses.txt");
+      if ((?fs::is_symlink(share)) || (?fs::is_symlink(notices)) || (?fs::is_symlink(license)) || ((?fs::exists(license)) && !(?fs::is_regular_file(license)))) {
+        return unexpected(manager_errc::detail(std::format("refusing to overwrite manager license path: {}", license.view())));
+      }
+      ?fs::create_directories(notices);
+      bool had_license = ?fs::exists(license);
+      auto old_binary = tmp.path / fs::path("old-gtiup");
+      auto old_metadata = tmp.path / fs::path("old-manager.json");
+      auto old_license = tmp.path / fs::path("old-licenses");
+      ?fs::create_hard_link(destination, old_binary);
+      ?fs::copy_file(record, old_metadata);
+      if (had_license) {
+        ?fs::copy_file(license, old_license);
+      }
+      mut auto new_metadata = std::json::value::object();
+      new_metadata.set("schema", std::json::value(int64_t(1)));
+      new_metadata.set("version", std::json::value(version.clone()));
+      new_metadata.set("sha256", std::json::value(digest.clone()));
+      auto staged_metadata = tmp.path / fs::path("manager.json");
+      ?write_document(staged_metadata, new_metadata);
+
+      // Keep failure inside this scope until every changed file is rolled back.
+      mut bool binary_changed = false;
+      mut bool metadata_changed = false;
+      mut bool license_changed = false;
+      mut bool failed = false;
+      mut std::string failure{};
+      auto binary_result = fs::rename(candidate, destination);
+      if (!binary_result) {
+        failed = true;
+        failure = std::format("cannot replace {}: {}", destination.view(), error_message(binary_result.error()));
+      } else {
+        binary_changed = true;
+        if (!update_failure("binary")) {
+          failed = true;
+          failure = "injected manager update failure (binary)";
+        }
+      }
+      if (!failed) {
+        auto metadata_result = fs::rename(staged_metadata, record);
+        if (!metadata_result) {
+          failed = true;
+          failure = std::format("cannot replace {}: {}", record.view(), error_message(metadata_result.error()));
+        } else {
+          metadata_changed = true;
+          if (!update_failure("metadata")) {
+            failed = true;
+            failure = "injected manager update failure (metadata)";
+          }
+        }
+      }
+      if (!failed) {
+        auto license_result = fs::rename(staged_license, license);
+        if (!license_result) {
+          failed = true;
+          failure = std::format("cannot replace {}: {}", license.view(), error_message(license_result.error()));
+        } else {
+          license_changed = true;
+          if (!update_failure("licenses")) {
+            failed = true;
+            failure = "injected manager update failure (licenses)";
+          }
+        }
+      }
+      if (failed) {
+        mut bool rollback_failed = false;
+        if (license_changed) {
+          if (had_license) {
+            if (!fs::rename(old_license, license)) {
+              rollback_failed = true;
+            }
+          } else {
+            if (!fs::remove(license)) {
+              rollback_failed = true;
+            }
+          }
+        }
+        if (metadata_changed && !fs::rename(old_metadata, record)) {
+          rollback_failed = true;
+        }
+        if (binary_changed && !fs::rename(old_binary, destination)) {
+          rollback_failed = true;
+        }
+        if (rollback_failed) {
+          auto recovery = tmp.path.string();
+          // Temp's destructor removes its path. Empty it to retain the originals.
+          tmp.path = fs::path();
+          status(std::format("Self-update rollback incomplete; recovery files: {}", recovery));
+          return unexpected(manager_errc::detail(std::format("self update failed and rollback was incomplete: {}; recovery files: {}", failure, recovery)));
+        }
+        return unexpected(manager_errc::detail(std::format("self update failed: {}; previous manager restored", failure)));
+      }
+      std::println("Updated gtiup {} -> {}", current, version);
+      return;
+    }
+
+    expected<void, manager_errc> bootstrap() {
+      auto lock = ?checked(Lock::Create(home), manager_errc::lock_failure);
+      auto bin = home / fs::path("bin");
+      ?fs::create_directories(bin);
+      if (?fs::is_symlink(bin)) {
+        return unexpected(manager_errc::detail(std::format("refusing to overwrite {}", bin.view())));
+      }
+      auto destination = bin / fs::path("gtiup");
+      auto self = ?checked(executable());
+      mut std::array<std::string_view, 2> tools{};
+      tools[std::size_t(0)] = "gti";
+      tools[std::size_t(1)] = "gti_lsp";
+      for (auto& name : tools) {
+        auto path = bin / fs::path(name);
+        bool symlink = ?fs::is_symlink(path);
+        if ((?fs::exists(path)) || symlink) {
+          if (!symlink || (?fs::read_symlink(path)) != fs::path("gtiup")) {
+            return unexpected(manager_errc::detail(std::format("refusing to overwrite {}", path.view())));
+          }
+        }
+      }
+      auto record = home / fs::path("manager.json");
+      if (?fs::is_symlink(record)) {
+        return unexpected(manager_errc::detail(std::format("refusing to overwrite {}", record.view())));
+      }
+      bool exists = ?fs::exists(destination);
+      if (?fs::is_symlink(destination)) {
+        return unexpected(manager_errc::detail(std::string("refusing to overwrite gtiup symlink")));
+      }
+      mut bool same_binary = false;
+      if (exists) {
+        same_binary = (?fs::canonical(destination)) == self;
+        if (!same_binary) {
+          auto metadata = ?read_document(record);
+          auto installed_digest = ?checked(sha256(destination), manager_errc::read_failure);
+          if ((?number_field(metadata, "schema")) != uint64_t(1) || (?text_field(metadata, "sha256")) != installed_digest) {
+            return unexpected(manager_errc::detail(std::string("refusing to overwrite an unrecognized gtiup binary; existing manager does not match its recorded checksum")));
+          }
+        }
+      }
+      if (!same_binary) {
+        auto tmp = ?checked(Temp::Create(bin));
+        auto candidate = tmp.path / fs::path("gtiup");
+        ?fs::copy_file(self, candidate);
+        ?make_executable(candidate);
+        ?fs::rename(candidate, destination);
+      }
+      mut auto metadata = std::json::value::object();
+      metadata.set("schema", std::json::value(int64_t(1)));
+      metadata.set("version", std::json::value(std::string(GTIUP_VERSION)));
+      auto digest = ?checked(sha256(destination), manager_errc::read_failure);
+      metadata.set("sha256", std::json::value(digest.clone()));
+      ?write_document(record, metadata);
+      for (auto& name : tools) {
+        auto path = bin / fs::path(name);
+        if (!(?fs::is_symlink(path))) {
+          ?fs::create_symlink(fs::path("gtiup"), path);
+        }
+      }
+      std::println("Installed gtiup {}\nAdd {} to PATH. Select a compiler with: gtiup default nightly", GTIUP_VERSION, bin.string());
+      return;
+    }
+  };
+}
