@@ -439,6 +439,38 @@ export namespace gtiup::lib {
       return;
     }
 
+    // Store directories are named TAG-PREFIX, where PREFIX is the shortest
+    // leading part of the content digest (at least five hex digits) that does
+    // not collide. A name is reused only when the settings record it as this
+    // exact compiler archive; any other existing directory, including an orphan
+    // of unknown identity, forces a longer prefix. The full digest always stays
+    // in the record, so the short name is cosmetic.
+    expected<std::string, manager_errc> store_directory(std::string_view tag, std::string& digest, bool reuse) {
+      auto store = home / fs::path("toolchains");
+      auto s = ?state();
+      for (mut std::size_t length = std::size_t(5); length <= digest.size(); ++length) {
+        auto name = std::format("{}-{}", tag, digest.substr(std::size_t(0), length));
+        auto target = store / fs::path(name.view());
+        if (!(?fs::exists(target)) && !(?fs::is_symlink(target))) {
+          return std::move(name);
+        }
+        if (!reuse) {
+          continue;
+        }
+        for (auto& record : s.at("toolchains").as_object()) {
+          if (!record.second.is_object() || record.second.contains("lsp")) {
+            continue;
+          }
+          auto recorded = ?optional_text_field(record.second, "directory");
+          auto recorded_digest = ?optional_text_field(record.second, "sha256");
+          if (recorded == name && recorded_digest == digest) {
+            return std::move(name);
+          }
+        }
+      }
+      return std::format("{}-{}", tag, digest);
+    }
+
     expected<std::string, manager_errc> selected() {
       auto toolchain_override = ?env("GTIUP_TOOLCHAIN").transform_error([](std::environment::errc) -> manager_errc {
         return manager_errc::env_not_set;
@@ -735,7 +767,7 @@ export namespace gtiup::lib {
       } else if (packaged_version != rel.version) {
         return unexpected(manager_errc::detail(std::string("archive version mismatch")));
       }
-      auto directory = std::format("{}-{}", rel.tag, digest);
+      auto directory = ?store_directory(rel.tag.view(), digest, true);
       status(std::format("Activating {}...", channel));
       auto target = store / fs::path(directory.view());
       if (?fs::is_symlink(target)) {
@@ -927,7 +959,7 @@ export namespace gtiup::lib {
       auto activation_text = std::format("{}\n{}", base.filename().string(), digest);
       ?checked<void, AtomicWriteError>(atomic_write(activation, activation_text), manager_errc::atomic_write_failure);
       auto activation_digest = ?checked(sha256(activation), manager_errc::read_failure);
-      auto directory = std::format("{}-{}", compiler_tag, activation_digest);
+      auto directory = ?store_directory(compiler_tag.view(), activation_digest, false);
       auto target = home / fs::path("toolchains") / fs::path(directory.view());
       if ((?fs::exists(target)) || (?fs::is_symlink(target))) {
         return unexpected(manager_errc::activation_exists);
