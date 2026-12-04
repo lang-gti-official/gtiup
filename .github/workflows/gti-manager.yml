@@ -51,9 +51,6 @@ jobs:
           cp -R vendor/registry "$GTI_PACKAGE_CACHE"
           gti fetch --offline
           git diff --exit-code -- gti.lock
-      - name: Select the active macOS SDK for native linking
-        if: runner.os == 'macOS'
-        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
       - name: Build the production manager
         run: gti build gtiup --release --offline --locked --verbose
       - name: Test the manager
