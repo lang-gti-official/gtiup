@@ -19,19 +19,31 @@ jobs:
       - name: Install Linux native development libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev libcurl4-openssl-dev
-      - name: Bootstrap the released manager and compiler
-        env:
-          GTIUP_VERSION: v0.6.0
+      - name: Install the published tip compiler
+        shell: bash
         run: |
-          sh install.sh --default-toolchain none --no-modify-path
-          echo "$HOME/.gtiup/bin" >> "$GITHUB_PATH"
-          for delay in 0 5 15; do
-            sleep "$delay"
-            if "$HOME/.gtiup/bin/gtiup" default tip; then
-              exit 0
-            fi
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) platform=linux-x64 ;;
+            macOS) platform=darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          archive="gti-tip-$platform.tar.gz"
+          prefix="$RUNNER_TEMP/gti-tip"
+          mkdir -p "$prefix"
+          cd "$RUNNER_TEMP"
+          for asset in "$archive" "$archive.sha256" BUILD_ID; do
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+              "https://github.com/lang-gti-official/gti/releases/download/tip/$asset" -o "$asset"
           done
-          exit 1
+          read -r digest filename < "$archive.sha256"
+          [[ "$filename" == "$archive" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          shasum -a 256 -c "$archive.sha256"
+          tar -xzf "$archive" -C "$prefix"
+          cmp BUILD_ID "$prefix/share/gti/BUILD_ID"
+          "$prefix/bin/gti" --version
+          cat BUILD_ID
+          echo "$prefix/bin" >> "$GITHUB_PATH"
       - name: Restore locked packages offline
         run: |
           export GTI_PACKAGE_CACHE="$RUNNER_TEMP/gtiup-packages"
