@@ -284,3 +284,5 @@ and tag that exact commit `vX.Y.Z`. The tag workflow rebuilds/tests the small
 manager, checks both platform inventories, generates provenance and creates an
 immutable GitHub release. Existing releases are never overwritten. Toolchain
 nightly/beta/stable publication stays in the compiler repository.
+
+The GitHub build uses the two registry packages pinned in `gti.lock`. The original package archives and registry metadata are in `vendor/registry`, including their license files. CI copies these inputs to a fresh package cache and runs `gti fetch --offline` before compiling.

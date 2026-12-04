@@ -1,0 +1,14 @@
+GTI-METADATA-CACHE1
+sha256:19792e538740e1314f63d37e6165e87d4d38db1c24bfa4fc8f6f669df6a57673
+registry-version = 1
+
+[archive]
+checksum = 'sha256:3d2b266985c757a589c6a39c039b1869fd360bbc39be7d76eb5b3798584134b8'
+file = 'source.gtipkg'
+
+[dependencies]
+
+[package]
+name = 'gti-libc'
+registry-name = 'libc'
+version = '0.5.0'

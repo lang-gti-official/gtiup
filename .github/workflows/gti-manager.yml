@@ -26,9 +26,12 @@ jobs:
           sh install.sh --default-toolchain none --no-modify-path
           echo "$HOME/.gtiup/bin" >> "$GITHUB_PATH"
           "$HOME/.gtiup/bin/gtiup" default tip
-      - name: Fetch locked package versions
+      - name: Restore locked packages offline
         run: |
-          gti fetch
+          export GTI_PACKAGE_CACHE="$RUNNER_TEMP/gtiup-packages"
+          echo "GTI_PACKAGE_CACHE=$GTI_PACKAGE_CACHE" >> "$GITHUB_ENV"
+          cp -R vendor/registry "$GTI_PACKAGE_CACHE"
+          gti fetch --offline
           git diff --exit-code -- gti.lock
       - name: Build the production manager
         run: gti build gtiup --release --offline --locked
