@@ -1,0 +1,27 @@
+export module gtiup.lib.temp;
+import std.filesystem;
+import std.string;
+import "../native/native.gti";
+
+namespace fs = std::filesystem;
+export namespace gtiup::lib {
+  struct Temp {
+    mut fs::path path;
+    Temp() {}
+
+    static expected<Temp, fs::errc> Create(fs::path& parent) {
+      ?fs::create_directories(parent);
+      std::string pattern = (parent / fs::path(".gtiup-XXXXXX")).string();
+      auto created = ?mkdtemp(pattern);
+
+      mut Temp temp{};
+      temp.path = fs::path(created.view());
+      return std::move(temp);
+    }
+
+    ~Temp() {
+      if (!path.empty()) { auto cleanup = fs::remove_all(path); }
+    }
+    Temp(Temp&) = delete;
+  };
+}

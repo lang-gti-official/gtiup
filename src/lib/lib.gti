@@ -1,0 +1,1047 @@
+export module gtiup.lib;
+import std.http;
+import std.charconv;
+
+import std.string;
+import std.environment;
+import std.optional;
+import std.memory;
+import std.cstdio;
+import std.filesystem;
+import std.vector;
+import std.format;
+import std.panic;
+import std.regex;
+import std.array;
+import std.set;
+import std.json;
+import toml;
+import libc;
+import gtiup.lib.downloads;
+import gtiup.lib.temp;
+import gtiup.version;
+import "../native/native.gti";
+
+namespace fs = std::filesystem;
+
+constexpr std::string_view link_pattern_str = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$";
+constexpr std::string_view version_pattern_str = "^v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-beta\\.([1-9][0-9]*))?$";
+constexpr uint64_t download_limit = uint64_t(1024 * 1024 * 1024);
+constexpr uint64_t archive_limit = 4 * download_limit;
+
+export namespace gtiup::lib {
+  enum errc {
+    None,
+    detail(std::string message),
+    wrong_release_selection,
+    wrong_selection,
+    not_a_release_channel,
+    preview_requested,
+    read_error,
+    invalid_version,
+    invalid_release,
+    stod_parse_error,
+    version_component_overflow,
+    environment_error,
+    invalid_test_server,
+    filesystem_error,
+    download_error,
+    toml_parse_error,
+    missing_toolchain_table,
+    missing_channel_table,
+    unsupported_top_level_key(std::string key),
+    unsupported_toolchain_setting(std::string key),
+  };
+
+  std::string error_message(errc& error) {
+    switch (error) {
+    case errc::detail(auto& message): return message.clone();
+    case errc::unsupported_top_level_key(auto& key): return std::format("unsupported top-level key: {}", key);
+    case errc::unsupported_toolchain_setting(auto& key): return std::format("unsupported toolchain setting: {}", key);
+    case errc::None: return "no error";
+    case errc::wrong_release_selection: return "expected tip, nightly, beta, stable, or X.Y.Z[-beta.N]";
+    case errc::wrong_selection: return "expected tip, nightly, beta, stable, X.Y.Z[-beta.N], or a linked toolchain name";
+    case errc::not_a_release_channel: return "not a release channel; linked toolchains are registered with gtiup link";
+    case errc::preview_requested: return "the preview channel is retired and no longer published; use nightly instead (gtiup install nightly). An installed preview keeps working until you uninstall it";
+    case errc::read_error: return "cannot read metadata";
+    case errc::invalid_version: return "invalid version";
+    case errc::invalid_release: return "invalid release metadata";
+    case errc::stod_parse_error: return "invalid version component";
+    case errc::version_component_overflow: return "version component exceeds the supported integer range";
+    case errc::environment_error: return "cannot read environment";
+    case errc::invalid_test_server: return "test server must be loopback (http://127.0.0.1:PORT)";
+    case errc::filesystem_error: return "filesystem operation failed";
+    case errc::download_error: return "download failed";
+    case errc::toml_parse_error: return "invalid TOML";
+    case errc::missing_toolchain_table: return "expected a [toolchain] table with a string channel";
+    case errc::missing_channel_table: return "toolchain.channel must be a string";
+    }
+  }
+
+  std::string error_message(fs::errc& error) {
+    switch (error) {
+    case fs::errc::invalid_argument: return "invalid filesystem argument";
+    case fs::errc::not_found: return "no such file or directory";
+    case fs::errc::permission_denied: return "permission denied";
+    case fs::errc::already_exists: return "file already exists";
+    case fs::errc::not_directory: return "not a directory";
+    case fs::errc::is_directory: return "is a directory";
+    case fs::errc::directory_not_empty: return "directory not empty";
+    case fs::errc::too_many_symlinks: return "too many symbolic links";
+    case fs::errc::no_space: return "no space left on device";
+    case fs::errc::read_only: return "read-only filesystem";
+    case fs::errc::cross_device: return "cross-device operation";
+    case fs::errc::name_too_long: return "filename too long";
+    case fs::errc::out_of_memory: return "out of memory";
+    case fs::errc::io_error: return "filesystem I/O error";
+    case fs::errc::unsupported: return "unsupported filesystem operation";
+    default: return "unknown filesystem error";
+    }
+  }
+
+  expected<std::optional<std::string>, std::environment::errc> env(std::string_view name) {
+    auto p = ?std::environment::get(name);
+    return std::move(p);
+  }
+
+  bool linked_name(std::string& s) {
+    return std::regex_match(s.view(), std::regex(link_pattern_str)) && !is_channel(s) && s != "none" && !std::regex_match(s.view(), std::regex(version_pattern_str));
+  }
+
+  expected<std::string, errc> release_selection(std::string& s) {
+    if (is_channel(s)) {
+      return s.clone();
+    }
+
+    if (!std::regex_match(s.view(), std::regex(version_pattern_str))) {
+      return unexpected(errc::wrong_release_selection);
+    }
+    if (s[0] == 'v') {
+      return s.clone();
+    } else {
+      mut std::string tmp{"v"};
+      tmp.append(s.view());
+      return std::move(tmp);
+    }
+  }
+
+  expected<std::string, errc> installable(std::string& s) {
+    if (linked_name(s)) {
+      return unexpected(errc::not_a_release_channel);
+    }
+
+    auto channel = ?release_selection(s);
+    if (channel == "preview") {
+      return unexpected(errc::preview_requested);
+    }
+    return std::move(channel);
+  }
+
+  expected<std::string, errc> selection(std::string& s) {
+    if (linked_name(s)) {
+      return s.clone();
+    }
+    if (!is_channel(s) && !std::regex_match(s.view(), std::regex(version_pattern_str))) {
+      return unexpected(errc::wrong_selection);
+    }
+    return release_selection(s);
+  }
+
+  std::string trim(std::string s) {
+    std::string scratch = " \n\r\t";
+    auto first = [&s, &scratch]() -> uint64_t {
+      mut uint64_t index = 0;
+      for (auto& c : s) {
+        if (!scratch.contains(c)) {
+          return index;
+        }
+        index++;
+      }
+      return std::string::npos;
+    };
+
+    auto find_last_not_of = [&s, &scratch]() -> uint64_t {
+      mut uint64_t last = 0;
+      mut uint64_t index = 0;
+      while (index < s.size()) {
+        if (!scratch.contains(s[index])) {
+          last = index;
+        }
+        index++;
+      }
+      return last;
+    };
+
+    return first() == std::string::npos ? std::string("") : s.substr(first(), find_last_not_of() - first() + 1);
+  }
+
+  enum class read_error {
+    too_large,
+    unreadable
+  };
+
+  expected<std::string, read_error> read(std::filesystem::path& p, uint64_t limit = uint64_t(8 * 1024 * 1024)) {
+    auto size = std::filesystem::file_size(p);
+    if (!size) {
+      return unexpected(read_error::unreadable);
+    }
+    if (size.value() > limit) {
+      return unexpected(read_error::too_large);
+    }
+    mut auto opened = std::fopen(p.view(), std::file_mode::read);
+    if (!opened) {
+      return unexpected(read_error::unreadable);
+    }
+    mut auto file = std::move(opened).value();
+    mut std::string text = std::string("");
+    while (true) {
+      mut auto chunk = std::fread(*file, std::size_t(65536));
+      if (!chunk) {
+        return unexpected(read_error::unreadable);
+      }
+      if (chunk.value().size() == std::size_t(0)) {
+        break;
+      }
+      if (uint64_t(chunk.value().size()) > limit - uint64_t(text.size())) {
+        return unexpected(read_error::too_large);
+      }
+      text.append(chunk.value().view());
+    }
+    return std::move(text); // std::string is move-only
+  }
+
+  // Inputs are canonical paths. A text prefix alone is not containment:
+  // "/tools-other" must not be accepted as a child of "/tools".
+  bool contains(fs::path& root, fs::path& path) {
+    auto root_text = root.view();
+    auto path_text = path.view();
+    if (root_text.empty() || path_text.size() < root_text.size()) return false;
+    for (mut std::size_t i = 0; i < root_text.size(); ++i) {
+      if (root_text[i] != path_text[i]) return false;
+    }
+    if (path_text.size() == root_text.size()) return true;
+    if (root_text[root_text.size() - std::size_t(1)] == '/') return true;
+    return path_text[root_text.size()] == '/';
+  }
+
+  bool is_channel(std::string& s) {
+    return s == "preview" || s == "tip" || s == "nightly" || s == "beta" || s == "stable";
+  }
+
+  expected<std::filesystem::path, std::filesystem::errc> get_exec_path() {
+    return executable_path();
+  }
+
+  bool rolling(std::string& s) {
+    return s == "preview" || s == "tip" || s == "nightly";
+  }
+
+  std::string host() {
+#if target.os == "macos" && target.arch == "arm64"
+    return "darwin-arm64";
+#elif target.os == "linux" && target.arch == "x86_64"
+    return "linux-x64";
+#else
+#error "supported toolchain hosts: macOS arm64 and Linux x64";
+#endif
+  }
+
+  expected<fs::path, std::filesystem::errc> executable() {
+#if target.os == "macos"
+    auto path = ?get_exec_path();
+    return fs::canonical(path);
+#else
+    return fs::canonical("/proc/self/exe");
+#endif
+  }
+
+  enum class AtomicWriteError {
+    staging_failed,
+    write_failed,
+    flush_failed,
+    close_failed,
+    rename_failed,
+  };
+
+  // Publishes only after all bytes have been written, synced, and closed.
+  // Temp removes the staging directory on success and every error return.
+  expected<void, AtomicWriteError> atomic_write(fs::path& p, std::string& text) {
+    auto parent = p.parent_path();
+    auto created = Temp::Create(parent);
+    if (!created) {
+      return unexpected(AtomicWriteError::staging_failed);
+    }
+    auto tmp = std::move(created).value();
+    auto staged = tmp.path / fs::path("settings");
+    auto staged_text = staged.string();
+    c_int fd = manager_staged_open(staged_text.c_string());
+    if (fd < 0) {
+      return unexpected(AtomicWriteError::staging_failed);
+    }
+
+    mut c_size_t written = 0;
+    c_size_t length = c_size_t(text.size());
+    unsafe {
+      const uint8_t* bytes = std::c_string_bytes(text.c_string());
+      while (written < length) {
+        // The native adapter retries EINTR without exposing errno storage.
+        auto n = manager_write_retry(fd, bytes + written, length - written);
+        if (n <= 0) {
+          [[discard]] libc::close(fd);
+          return unexpected(AtomicWriteError::write_failed);
+        }
+        written += c_size_t(n);
+      }
+    }
+    if (libc::fsync(fd) != 0) {
+      [[discard]] libc::close(fd);
+      return unexpected(AtomicWriteError::flush_failed);
+    }
+    if (libc::close(fd) != 0) {
+      return unexpected(AtomicWriteError::close_failed);
+    }
+    auto renamed = fs::rename(staged, p);
+    if (!renamed) {
+      return unexpected(AtomicWriteError::rename_failed);
+    }
+    return;
+  }
+
+  enum class Sha256Error {
+    invalid_path,
+    open_failed,
+    initialization_failed,
+    read_failed,
+    update_failed,
+    finalization_failed,
+    out_of_memory,
+  };
+
+  // Streams the file in bounded chunks and returns 64 lowercase hex digits.
+  expected<std::string, Sha256Error> sha256(fs::path& p) {
+    auto path = p.string();
+    auto view = path.view();
+    for (mut std::size_t i = 0; i < view.size(); i++) {
+      if (view[i] == '\0') {
+        return unexpected(Sha256Error::invalid_path);
+      }
+    }
+    mut c_int status = 0;
+    unsafe {
+      auto digest = manager_sha256_file(path.c_string(), &status);
+      if (status == 1) {
+        return unexpected(Sha256Error::open_failed);
+      }
+      if (status == 2) {
+        return unexpected(Sha256Error::initialization_failed);
+      }
+      if (status == 3) {
+        return unexpected(Sha256Error::read_failed);
+      }
+      if (status == 4) {
+        return unexpected(Sha256Error::update_failed);
+      }
+      if (status != 0 || digest == nullptr) {
+        return unexpected(Sha256Error::finalization_failed);
+      }
+      // The native thread-local result is copied before another call can replace it.
+      auto result = std::string::try_from_c_string(digest);
+      if (!result) {
+        return unexpected(Sha256Error::out_of_memory);
+      }
+      return std::move(result).value();
+    }
+  }
+
+  expected<std::string, errc> project_selection(fs::path& path, bool legacy) {
+    auto contents = ?read(path, uint64_t(64 * 1024)).transform_error([](read_error error) -> errc {
+      return errc::detail(error_message(error));
+    }
+    );
+
+    if (legacy) {
+      auto name = trim(contents.clone());
+      if (is_channel(name) || linked_name(name) || std::regex_match(name.view(), std::regex(version_pattern_str))) {
+        return selection(name);
+      }
+    }
+
+    auto document = ?toml::parse_document(contents.view()).transform_error([](toml::Error error) -> errc {
+      return errc::detail(std::format("invalid TOML: {} at line {}, column {}", error.message, error.line, error.column));
+    }
+    );
+
+    auto entries = ?document.entries().transform_error([](toml::Error error) -> errc {
+      return errc::detail(std::format("invalid TOML: {} at line {}, column {}", error.message, error.line, error.column));
+    }
+    );
+
+    for (auto& [key, value] : entries) {
+      if (key != "toolchain") {
+        return unexpected(errc::unsupported_top_level_key(key.clone()));
+      }
+    }
+
+    auto toolchain = ?document.get("toolchain").transform_error([](toml::Error) -> errc {
+      return errc::missing_toolchain_table;
+    }
+    );
+
+    auto toolchain_entries = ?toolchain.entries().transform_error([](toml::Error error) -> errc {
+      return errc::detail(std::format("invalid TOML: {} at line {}, column {}", error.message, error.line, error.column));
+    }
+    );
+
+    for (auto& [key, value] : toolchain_entries) {
+      if (key != "channel") {
+        return unexpected(errc::unsupported_toolchain_setting(key.clone()));
+      }
+    }
+
+    auto channel = ?toolchain.get("channel").transform_error([](toml::Error) -> errc {
+      return errc::missing_channel_table;
+    }
+    );
+
+    auto channel_str = ?channel.as_string().transform_error([](toml::Error error) -> errc {
+      return errc::detail(std::format("toolchain.channel must be a string: {}", error.message));
+    }
+    );
+
+    return selection(channel_str);
+
+  }
+
+  expected<uint64_t, errc> version_component(std::string& text) {
+    mut uint64_t value = uint64_t(0);
+    auto parsed = std::from_chars(text.view(), value);
+    if (parsed.ec != std::parse_errc::none || parsed.position != text.size()) {
+      return unexpected(errc::version_component_overflow);
+    }
+    return value;
+  }
+
+  expected<std::array<uint64_t, 4>, errc> version_key(std::string& s) {
+    auto matches = std::regex_match(s.view(), std::regex(version_pattern_str));
+    if (!matches) { return unexpected(errc::invalid_version); }
+    mut std::array<uint64_t, 4> key{};
+    key[std::size_t(0)] = ?version_component(matches.str(std::size_t(1)));
+    key[std::size_t(1)] = ?version_component(matches.str(std::size_t(2)));
+    key[std::size_t(2)] = ?version_component(matches.str(std::size_t(3)));
+    if (matches.matched(std::size_t(5))) {
+      key[std::size_t(3)] = ?version_component(matches.str(std::size_t(5)));
+    }
+    return std::move(key);
+  }
+
+  expected<std::json::value, errc> remote_json(std::http::url& url, bool test) {
+    auto parent = ?fs::temp_directory_path().transform_error([](fs::errc error) -> errc { return errc::detail(error_message(error)); });
+    auto tmp = ?Temp::Create(parent).transform_error([](fs::errc error) -> errc { return errc::detail(error_message(error)); });
+    auto path = tmp.path / fs::path("metadata");
+    ?download(url, path, uint64_t(8 * 1024 * 1024), test).transform_error([&url](DownloadError error) -> errc {
+      return errc::detail(std::format("download failed: {}: {}", url.string(), error_message(error)));
+    });
+    auto text = ?read(path).transform_error([&url](read_error error) -> errc {
+      return errc::detail(std::format("{}: {}", url.string(), error_message(error)));
+    });
+    return std::json::decode<std::json::value>(text.view()).transform_error([&url](std::json::error error) -> errc {
+      return errc::detail(std::format("invalid JSON from {}: {}", url.string(), error_message(error)));
+    });
+  }
+
+  export struct Endpoints {
+    mut {
+      std::http::url manager_api = std::http::url::parse("https://api.github.com/repos/lang-gti-official/gtiup").expect("invalid manager API URL");
+      std::http::url manager_downloads = std::http::url::parse("https://github.com/lang-gti-official/gtiup/releases/download/").expect("invalid manager downloads URL");
+      std::http::url api = std::http::url::parse("https://api.github.com/repos/lang-gti-official/gti").expect("invalid API URL");
+      std::http::url downloads = std::http::url::parse("https://github.com/lang-gti-official/gti/releases/download/").expect("invalid downloads URL");
+      std::http::url status = std::http::url::parse("https://raw.githubusercontent.com/lang-gti-official/gti/release-status/release-status.json").expect("invalid release status URL");
+      bool test = false;
+    }
+    Endpoints() {}
+
+    static expected<Endpoints, errc> Create() {
+      mut Endpoints e{};
+
+#ifdef GTIUP_TESTING
+      auto server = ?env("GTIUP_TEST_SERVER").transform_error([](std::environment::errc error) -> errc { return errc::environment_error; });
+      if (server && !server.value().empty()) {
+        if (!std::regex_match(server.value().view(), std::regex("^http://127\\.0\\.0\\.1:[0-9]+$"))) {
+          return unexpected(errc::invalid_test_server);
+        }
+        auto base = ?std::http::url::parse(server.value().view()).transform_error([](std::http::url_errc error) -> errc { return errc::invalid_test_server; });
+        e.api = base / "api";
+        e.manager_api = base / "manager-api";
+        e.manager_downloads = base / "manager-downloads" / "";
+        e.downloads = base / "downloads" / "";
+        e.status = base / "status";
+        e.test = true;
+      }
+#endif
+      return std::move(e);
+    }
+  };
+
+  struct Release {
+    mut std::string tag{};
+    mut std::string stem{};
+    mut std::string version{};
+  };
+
+  // Download and parse a JSON document.
+  expected<std::json::value, errc> release_document(std::http::url& url, bool test) {
+    return remote_json(url, test);
+  }
+
+  // Constructed endpoint URLs go through the URL parser first.
+  expected<std::json::value, errc> release_document(std::string& address, bool test) {
+    mut auto parsed_url = std::http::url::parse(address.view());
+
+    if (!parsed_url) {
+      return unexpected(errc::invalid_release);
+    }
+
+    auto url = std::move(parsed_url).expect("URL parsing succeeded");
+    return release_document(url, test);
+  }
+
+  expected<Release, errc> release(mut std::string channel, Endpoints& urls) {
+    channel = ?release_selection(channel);
+
+    // A value starts as JSON null. This preserves the original
+    // distinction between rolling channels and loaded status metadata.
+    mut std::json::value status{};
+
+    if (!rolling(channel)) {
+      status = ?release_document(urls.status, urls.test);
+
+      if (!status.is_object() || !status.contains("schema") || !status.contains("stable") || !status.contains("yanked") || !status.contains("withdrawn")) {
+        return unexpected(errc::detail(std::string("invalid release status")));
+      }
+
+      if (status.at("schema").type() != std::json::value_kind::signed_integer || status.at("schema").as_int64() != int64_t(1) || !status.at("stable").is_array() || !status.at("yanked").is_array() || !status.at("withdrawn").is_array()) {
+        return unexpected(errc::detail(std::string("invalid release status")));
+      }
+
+      for (auto& entry : status.at("stable").as_array()) {
+        if (!entry.is_string()) {
+          return unexpected(errc::detail(std::string("invalid stable status")));
+        }
+
+        auto& version = entry.as_string();
+        auto selected = ?release_selection(version);
+
+        mut std::string expected_tag{"v"};
+        expected_tag.append(version.view());
+
+        if (selected != expected_tag || version.find("-beta.") != std::string::npos) {
+          return unexpected(errc::detail(std::string("invalid stable status")));
+        }
+      }
+
+      for (auto& entry : status.at("yanked").as_array()) {
+        if (!entry.is_object() || !entry.contains("version") || !entry.at("version").is_string()) {
+          return unexpected(errc::detail(std::string("invalid yanked version")));
+        }
+
+        auto& version = entry.at("version").as_string();
+        auto selected = ?release_selection(version);
+
+        mut std::string expected_tag{"v"};
+        expected_tag.append(version.view());
+
+        if (selected != expected_tag || version.find("-beta.") != std::string::npos) {
+          return unexpected(errc::detail(std::string("invalid yanked version")));
+        }
+      }
+
+      for (auto& entry : status.at("withdrawn").as_array()) {
+        if (!entry.is_object() || !entry.contains("tag") || !entry.at("tag").is_string()) {
+          return unexpected(errc::detail(std::string("invalid withdrawn tag")));
+        }
+
+        auto& tag = entry.at("tag").as_string();
+        auto selected = ?release_selection(tag);
+
+        if (selected != tag || tag.find("-beta.") == std::string::npos) {
+          return unexpected(errc::detail(std::string("invalid withdrawn tag")));
+        }
+      }
+    }
+
+    if (channel == "stable" || channel == "beta") {
+      mut std::vector<std::string> candidates{};
+
+      if (channel == "stable") {
+        for (auto& entry : status.at("stable").as_array()) {
+          auto selected = ?release_selection(entry.as_string());
+          candidates.push_back(std::move(selected));
+        }
+      } else {
+        for (mut int page = 1;; ++page) {
+          if (page > 100) {
+            return unexpected(errc::detail(std::string("release pagination limit exceeded")));
+          }
+
+          mut std::string address{urls.api.view()};
+          address.append("/releases?per_page=100&page=");
+          auto page_text = std::to_string(page);
+          address.append(page_text.view());
+
+          auto batch = ?release_document(address, urls.test);
+
+          if (!batch.is_array()) {
+            return unexpected(errc::detail(std::string("invalid release list")));
+          }
+
+          for (auto& entry : batch.as_array()) {
+            if (!entry.is_object() || !entry.contains("tag_name") || !entry.contains("draft") || !entry.contains("prerelease") || !entry.at("tag_name").is_string() || !entry.at("draft").is_bool() || !entry.at("prerelease").is_bool()) {
+              return unexpected(errc::detail(std::string("invalid release list")));
+            }
+
+            auto& tag = entry.at("tag_name").as_string();
+
+            if (!entry.at("draft").as_bool() && entry.at("prerelease").as_bool() && std::regex_match(tag.view(), std::regex(version_pattern_str)) && tag.find("-beta.") != std::string::npos) {
+              auto selected = ?release_selection(tag);
+              candidates.push_back(std::move(selected));
+            }
+          }
+
+          if (batch.as_array().size() < std::size_t(100)) {
+            break;
+          }
+        }
+      }
+
+      if (candidates.empty()) {
+        return unexpected(errc::detail(std::format("no {} release published; choose another channel explicitly", channel)));
+      }
+
+      // Select the highest version without copying an owning string.
+      mut std::size_t best = std::size_t(0);
+
+      for (mut std::size_t i = std::size_t(1); i < candidates.size(); ++i) {
+        auto best_key = ?version_key(candidates[best]);
+        auto candidate_key = ?version_key(candidates[i]);
+
+        for (mut std::size_t part = std::size_t(0); part < std::size_t(4); ++part) {
+          if (best_key[part] < candidate_key[part]) {
+            best = i;
+            break;
+          }
+          if (best_key[part] > candidate_key[part]) {
+            break;
+          }
+        }
+      }
+
+      channel = candidates[best].clone();
+    }
+
+    if (channel.empty()) {
+      return unexpected(errc::detail(std::string("empty release selection")));
+    }
+
+    mut std::string version = channel.clone();
+
+    if (channel[std::size_t(0)] == 'v') {
+      auto beta_position = channel.find("-beta.");
+
+      if (beta_position == std::string::npos) {
+        version = channel.substr(std::size_t(1));
+      } else {
+        version = channel.substr(std::size_t(1), beta_position - std::size_t(1));
+      }
+    }
+
+    if (!status.is_null()) {
+      for (auto& entry : status.at("yanked").as_array()) {
+        if (entry.at("version").as_string() == version) {
+          return unexpected(errc::detail(std::format("{} is yanked; choose another explicitly", channel)));
+        }
+      }
+
+      for (auto& entry : status.at("withdrawn").as_array()) {
+        if (entry.at("tag").as_string() == channel) {
+          return unexpected(errc::detail(std::format("{} is withdrawn; choose another explicitly", channel)));
+        }
+      }
+    }
+
+    mut std::string metadata_address{urls.api.view()};
+    metadata_address.append("/releases/tags/");
+    metadata_address.append(channel.view());
+
+    auto metadata = ?release_document(metadata_address, urls.test);
+
+    if (!metadata.is_object() || !metadata.contains("draft") || !metadata.contains("tag_name") || !metadata.at("draft").is_bool() || !metadata.at("tag_name").is_string()) {
+      return unexpected(errc::detail(std::string("release identity mismatch")));
+    }
+
+    if (metadata.at("draft").as_bool() || metadata.at("tag_name").as_string() != channel) {
+      return unexpected(errc::detail(std::string("release identity mismatch")));
+    }
+
+    bool beta = channel.find("-beta.") != std::string::npos;
+
+    if (!rolling(channel)) {
+      if (!metadata.contains("prerelease") || !metadata.at("prerelease").is_bool() || metadata.at("prerelease").as_bool() != beta) {
+        return unexpected(errc::detail(std::string("release stage mismatch")));
+      }
+
+      if (!beta) {
+        mut bool published = false;
+
+        for (auto& entry : status.at("stable").as_array()) {
+          if (entry.as_string() == version) {
+            published = true;
+            break;
+          }
+        }
+
+        if (!published) {
+          return unexpected(errc::detail(std::string("stable release not recorded as published")));
+        }
+      }
+    }
+
+    mut std::string stem{"gti-"};
+
+    if (rolling(channel)) {
+      stem.append(channel.view());
+    } else {
+      stem.append("v");
+      stem.append(version.view());
+    }
+
+    Release result = {
+      .tag = std::move(channel),
+      .stem = std::move(stem),
+      .version = std::move(version)
+    };
+    return std::move(result);
+  }
+
+  enum class extract_error {
+    archive_open_failed, invalid_archive, unsafe_path, unsupported_entry,
+    duplicate_entry, too_many_entries, size_limit, filesystem_error,
+    write_failed, archive_changed, out_of_memory
+  };
+
+  enum class version_error { probe_failed, timed_out, output_limit, unsuccessful_exit, out_of_memory };
+
+  // Copy native text before advancing the reader invalidates its storage.
+  class ArchiveReader {
+    int64_t handle;
+    ArchiveReader(int64_t value) : handle(value) {}
+  public:
+    ArchiveReader(ArchiveReader&) = delete;
+    ~ArchiveReader() { manager_archive_close(handle); }
+    static expected<ArchiveReader, extract_error> open(fs::path& package) {
+      auto text = package.string();
+      auto handle = manager_archive_open(text.c_string());
+      if (handle == int64_t(0)) { return unexpected(extract_error::archive_open_failed); }
+      return ArchiveReader(handle);
+    }
+    expected<bool, extract_error> next() {
+      auto code = manager_archive_next(handle);
+      if (code < 0) { return unexpected(extract_error::invalid_archive); }
+      return code == 1;
+    }
+    expected<std::string, extract_error> name() {
+      unsafe {
+        auto text = manager_archive_name(handle);
+        if (text == nullptr) { return unexpected(extract_error::unsafe_path); }
+        return std::string::try_from_c_string(text).transform_error([](std::c_string_errc error) -> extract_error { return extract_error::out_of_memory; });
+      }
+    }
+    expected<std::string, extract_error> link() {
+      unsafe {
+        auto text = manager_archive_link(handle);
+        if (text == nullptr) { return unexpected(extract_error::unsafe_path); }
+        return std::string::try_from_c_string(text).transform_error([](std::c_string_errc error) -> extract_error { return extract_error::out_of_memory; });
+      }
+    }
+    int kind() { return int(manager_archive_kind(handle)); }
+    int64_t size() { return manager_archive_size(handle); }
+    expected<void, extract_error> write(fs::path& target) {
+      auto text = target.string();
+      if (manager_archive_write(handle, text.c_string()) != 0) { return unexpected(extract_error::write_failed); }
+      return;
+    }
+  };
+
+  expected<T, extract_error> archive_fs<T>(expected<T, fs::errc> result) {
+    return std::move(result).transform_error([](fs::errc error) -> extract_error { return extract_error::filesystem_error; });
+  }
+
+  // Reject traversal before normalization; normalize aliases for duplicate checks.
+  expected<std::string, extract_error> archive_relative(std::string& raw) {
+    if (raw.empty() || raw.size() > std::size_t(4096) || raw[std::size_t(0)] == '/') {
+      return unexpected(extract_error::unsafe_path);
+    }
+    mut std::string normalized{};
+    mut std::size_t begin = std::size_t(0);
+    for (mut std::size_t i = std::size_t(0); i <= raw.size(); ++i) {
+      if (i < raw.size() && (raw[i] == '\0' || raw[i] == '\\')) { return unexpected(extract_error::unsafe_path); }
+      if (i < raw.size() && raw[i] != '/') { continue; }
+      auto part = raw.substr(begin, i - begin);
+      if (part == "..") { return unexpected(extract_error::unsafe_path); }
+      if (!part.empty() && part != ".") {
+        if (!normalized.empty()) { normalized.append("/"); }
+        normalized.append(part.view());
+      }
+      begin = i + std::size_t(1);
+    }
+    if (normalized.empty()) { normalized = std::string("."); }
+    return std::move(normalized);
+  }
+
+  struct ArchiveMember {
+    std::string name;
+    std::string link;
+    int kind;
+    int64_t size;
+  };
+
+  // The caller supplies a private, empty staging directory. No archive writes
+  // occur until all names, links, kinds and advertised sizes have been checked.
+  expected<void, extract_error> extract(fs::path& package, fs::path& destination) {
+    if ((?archive_fs(fs::is_symlink(destination))) || !(?archive_fs(fs::is_directory(destination)))) {
+      return unexpected(extract_error::unsafe_path);
+    }
+    auto existing = ?archive_fs(fs::directory_entries(destination));
+    if (!existing.empty()) { return unexpected(extract_error::unsafe_path); }
+    auto root = ?archive_fs(fs::canonical(destination));
+    mut std::vector<ArchiveMember> members{};
+    mut std::set<std::string> paths{};
+    mut std::set<std::string> links{};
+    mut uint64_t total = uint64_t(0);
+    {
+      auto reader = ?ArchiveReader::open(package);
+      while (?reader.next()) {
+        auto raw = ?reader.name();
+        auto name = ?archive_relative(raw);
+        auto kind = reader.kind();
+        if (kind == 0) { return unexpected(extract_error::unsupported_entry); }
+        auto size = reader.size();
+        if (size < int64_t(0) || uint64_t(size) > archive_limit - total) { return unexpected(extract_error::size_limit); }
+        total += uint64_t(size);
+        if (name == "." && kind != 2) { return unexpected(extract_error::unsupported_entry); }
+        if (members.size() >= std::size_t(100000)) { return unexpected(extract_error::too_many_entries); }
+        if (name != ".") {
+          if (paths.contains(name)) { return unexpected(extract_error::duplicate_entry); }
+          paths.insert(name.clone());
+        }
+        mut std::string link{};
+        if (kind == 3) {
+          auto raw_link = ?reader.link();
+          link = ?archive_relative(raw_link);
+          links.insert(name.clone());
+        }
+        ArchiveMember member = {.name = std::move(name), .link = std::move(link), .kind = kind, .size = size};
+        members.push_back(std::move(member));
+      }
+    }
+    for (auto& member : members) {
+      mut auto parent = fs::path(member.name.view()).parent_path();
+      while (!parent.empty()) {
+        auto text = parent.string();
+        if (links.contains(text)) { return unexpected(extract_error::unsafe_path); }
+        parent = parent.parent_path();
+      }
+    }
+    auto reader = ?ArchiveReader::open(package);
+    mut std::size_t index = std::size_t(0);
+    while (?reader.next()) {
+      if (index >= members.size()) { return unexpected(extract_error::archive_changed); }
+      auto& member = members[index];
+      auto raw = ?reader.name();
+      auto name = ?archive_relative(raw);
+      if (name != member.name || reader.kind() != member.kind || reader.size() != member.size) {
+        return unexpected(extract_error::archive_changed);
+      }
+      if (member.kind == 3) {
+        auto raw_link = ?reader.link();
+        auto link = ?archive_relative(raw_link);
+        if (link != member.link) { return unexpected(extract_error::archive_changed); }
+      }
+      ++index;
+      if (name == ".") { continue; }
+      auto target = root / fs::path(name.view());
+      ?archive_fs(fs::create_directories(target.parent_path()));
+      if (member.kind == 2) { ?archive_fs(fs::create_directories(target)); }
+      else if (member.kind == 3) { ?archive_fs<void>(fs::create_symlink(fs::path(member.link.view()), target)); }
+      else { ?reader.write(target); }
+    }
+    if (index != members.size()) { return unexpected(extract_error::archive_changed); }
+    return;
+  }
+
+  // Call only after verifying the candidate's release checksum. The native
+  // adapter uses exact argv, /dev/null stdin, a 5 s deadline and 256-byte cap.
+  expected<std::string, version_error> manager_version(fs::path& binary) {
+    auto text = binary.string();
+    mut c_int error = 0;
+    unsafe {
+      auto raw = manager_probe_version(text.c_string(), &error);
+      if (raw == nullptr) {
+        if (error == 2) { return unexpected(version_error::timed_out); }
+        if (error == 3) { return unexpected(version_error::output_limit); }
+        if (error == 4) { return unexpected(version_error::unsuccessful_exit); }
+        return unexpected(version_error::probe_failed);
+      }
+      auto copied = ?std::string::try_from_c_string(raw).transform_error([](std::c_string_errc error) -> version_error { return version_error::out_of_memory; });
+      return trim(std::move(copied));
+    }
+  }
+
+  std::string native_error_message(c_int code) {
+    unsafe {
+      auto copied = std::string::try_from_c_string(manager_error_text(code));
+      if (copied) { return std::move(copied).value(); }
+    }
+    return std::format("operating system error {}", code);
+  }
+
+  enum class ExecuteError { invalid_argument, native_failure(c_int code) };
+
+  // Success replaces this process, preserving PID, signals and the tool's exit
+  // status. Only a failed exec returns; no shell interprets these arguments.
+  expected<void, ExecuteError> execute(fs::path& binary, std::vector<std::string>& args) {
+    auto path = binary.string();
+    if (path.empty()) {
+      return unexpected(ExecuteError::invalid_argument);
+    }
+    for (auto c : path) { if (c == '\0') { return unexpected(ExecuteError::invalid_argument); } }
+    mut std::string words = path.clone();
+    words.push_back('\0');
+    for (auto& arg : args) {
+      for (auto c : arg) { if (c == '\0') { return unexpected(ExecuteError::invalid_argument); } }
+      words.append(arg.view());
+      words.push_back('\0');
+    }
+    unsafe {
+      auto code = manager_exec(path.c_string(), std::c_string_bytes(words.c_string()), c_size_t(words.size()));
+      return unexpected(ExecuteError::native_failure(code));
+    }
+  }
+
+  void status(std::string& message) {
+    [[discard]] std::try_write_stderr("gtiup: ");
+    [[discard]] std::try_write_stderr(message.view());
+    [[discard]] std::try_write_stderr("\n");
+  }
+
+  void help() {
+    constexpr std::string_view message = std::concat!( {
+    " — GTI toolchain manager\n",
+    "  self-install [--default-toolchain CHANNEL|none]\n",
+    "  self update\n",
+    "  install [-v|--verbose] CHANNEL\n",
+    "  update [-v|--verbose] CHANNEL [lsp]\n",
+    "  uninstall CHANNEL\n",
+    "  default CHANNEL|NAME\n",
+    "  link NAME PREFIX | unlink NAME\n",
+    "  update lsp [CHANNEL]\n",
+    "  list | show | which gti|gti_lsp | gc\n",
+    "  run CHANNEL|NAME gti|gti_lsp [ARGS...]\n",
+    "Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N ",
+      "(preview is retired)\n",
+    "Linked toolchains: an existing install prefix registered with ",
+      "gtiup link; never updated or deleted by gtiup\n",
+    "Project selection: nearest gti-toolchain or gti-toolchain.toml; override: ",
+      "GTIUP_TOOLCHAIN or gti +CHANNEL\n",
+  } );
+    std::print("gtiup ");
+    std::print(GTIUP_VERSION);
+    std::println(message);
+  }
+
+  std::string error_message(read_error& error) {
+    switch (error) {
+    case read_error::too_large: return "file exceeds size limit";
+    case read_error::unreadable: return "cannot read file";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(AtomicWriteError& error) {
+    switch (error) {
+    case AtomicWriteError::staging_failed: return "cannot stage settings";
+    case AtomicWriteError::write_failed: return "cannot write settings";
+    case AtomicWriteError::flush_failed: return "cannot flush settings";
+    case AtomicWriteError::close_failed: return "cannot close settings";
+    case AtomicWriteError::rename_failed: return "cannot publish settings";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(Sha256Error& error) {
+    switch (error) {
+    case Sha256Error::invalid_path: return "invalid hash input path";
+    case Sha256Error::open_failed: return "cannot open file for hashing";
+    case Sha256Error::initialization_failed: return "SHA256 initialization failed";
+    case Sha256Error::read_failed: return "read failed while hashing";
+    case Sha256Error::update_failed: return "SHA256 failed";
+    case Sha256Error::finalization_failed: return "SHA256 finalization failed";
+    case Sha256Error::out_of_memory: return "out of memory while hashing";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(extract_error& error) {
+    switch (error) {
+    case extract_error::archive_open_failed: return "cannot open archive";
+    case extract_error::invalid_archive: return "invalid or truncated archive";
+    case extract_error::unsafe_path: return "unsafe archive path or symlink traversal";
+    case extract_error::unsupported_entry: return "unsupported archive entry";
+    case extract_error::duplicate_entry: return "duplicate archive entry";
+    case extract_error::too_many_entries: return "excessive archive entries";
+    case extract_error::size_limit: return "archive exceeds extraction limit";
+    case extract_error::filesystem_error: return "cannot create archive member";
+    case extract_error::write_failed: return "archive write failed or size mismatch";
+    case extract_error::archive_changed: return "archive changed during extraction";
+    case extract_error::out_of_memory: return "archive reader allocation failed";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(version_error& error) {
+    switch (error) {
+    case version_error::probe_failed: return "cannot run manager version check";
+    case version_error::timed_out: return "manager version check timed out";
+    case version_error::output_limit: return "manager version output exceeds size limit";
+    case version_error::unsuccessful_exit: return "downloaded manager failed its version check";
+    case version_error::out_of_memory: return "out of memory during manager version check";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(std::environment::errc& error) {
+    switch (error) {
+    case std::environment::errc::invalid_name: return "invalid environment variable name";
+    case std::environment::errc::unsupported: return "environment access unsupported";
+    case std::environment::errc::out_of_memory: return "out of memory reading environment";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(std::http::url_errc& error) {
+    switch (error) {
+    case std::http::url_errc::invalid_scheme: return "invalid URL scheme";
+    case std::http::url_errc::missing_host: return "URL is missing a host";
+    case std::http::url_errc::invalid_host: return "invalid URL host";
+    case std::http::url_errc::invalid_port: return "invalid URL port";
+    case std::http::url_errc::invalid_percent_encoding: return "invalid URL percent encoding";
+    case std::http::url_errc::credentials_not_allowed: return "URL credentials are not allowed";
+    case std::http::url_errc::fragment_not_allowed: return "URL fragments are not allowed";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(std::json::error& error) {
+    return std::format("{} at line {}, column {} (byte {}, JSON path {})", error.description(), error.line, error.column, error.offset, error.path);
+  }
+
+}

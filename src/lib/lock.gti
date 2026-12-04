@@ -1,0 +1,78 @@
+export module gtiup.lib.lock;
+import gtiup.lib;
+import std.filesystem;
+import std.string;
+import libc;
+import "../native/native.gti";
+
+export namespace gtiup::lib {
+
+  enum class LockError {
+    create_directory_failed,
+    invalid_path,
+    open_failed,
+    lock_failed,
+  };
+
+  std::string error_message(LockError& error) {
+    switch (error) {
+    case LockError::create_directory_failed: return "cannot create manager directory";
+    case LockError::invalid_path: return "invalid manager lock path";
+    case LockError::open_failed: return "cannot open manager lock";
+    case LockError::lock_failed: return "cannot lock manager";
+    default: return "unknown error";
+    }
+  }
+
+  struct Lock {
+  private:
+    c_int fd;
+
+    Lock(c_int descriptor) : fd(descriptor) {}
+
+  public:
+    Lock(Lock& other) = delete;
+    Lock(Lock&& other) = default;
+
+    static expected<Lock, LockError> Create(std::filesystem::path& home) {
+      auto directories = std::filesystem::create_directories(home);
+      if (!directories) {
+        return unexpected(LockError::create_directory_failed);
+      }
+
+      auto filename = std::filesystem::path(".lock");
+      auto lock_path = home / filename;
+      auto text = lock_path.string();
+
+      // Native paths must not contain embedded NUL bytes.
+      auto view = text.view();
+      for (mut std::size_t i = 0; i < view.size(); i++) {
+        if (view[i] == '\0') {
+          return unexpected(LockError::invalid_path);
+        }
+      }
+
+      mut c_int descriptor = -1;
+      descriptor = manager_lock_open(text.c_string());
+
+      if (descriptor < 0) {
+        return unexpected(LockError::open_failed);
+      }
+
+      // Own the descriptor immediately, including the failure path below.
+      auto lock = Lock(descriptor);
+
+      mut c_int status = 0;
+      status = manager_lock_exclusive(descriptor);
+      if (status != 0) {
+        return unexpected(LockError::lock_failed);
+      }
+
+      return std::move(lock);
+    }
+
+    ~Lock() {
+      [[discard]] libc::close(this.fd);
+    }
+  };
+}

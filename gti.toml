@@ -1,0 +1,28 @@
+dependencies.libc = "^0.5.0"
+dependencies.toml = "^0.1.1"
+manifest-version = 1
+
+[package]
+name = "gtiup"
+version = "0.7.0"
+
+[targets.gtiup]
+kind = "executable"
+root = "src/main.gti"
+
+[targets.gtiup-test]
+kind = "executable"
+root = "src/main.gti"
+defines = ["GTIUP_TESTING"]
+
+[package.native]
+c-sources = ["src/native/native.c", "src/native/sha256.c", "src/native/manager_io.c"]
+libraries = ["archive"]
+
+[[package.native.platforms]]
+os = "linux"
+libraries = ["crypto"]
+
+[targets.helper-tests]
+kind = "test"
+root = "tests/helpers.gti"

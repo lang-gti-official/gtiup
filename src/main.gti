@@ -1,0 +1,290 @@
+import std;
+import gtiup.lib;
+import gtiup.lib.manager;
+import gtiup.lib.lock;
+import gtiup.version;
+
+namespace fs = std::filesystem;
+namespace up = gtiup::lib;
+
+// Keep recoverable failures on one path: one contextual message on stderr and
+// status 1. A successful tool proxy replaces this process, preserving its status.
+expected<T, std::string> checked<T>(expected<T, up::manager_errc> result) {
+  return std::move(result).transform_error([](up::manager_errc error) -> std::string {
+    return up::error_message(error);
+  });
+}
+expected<T, std::string> checked<T>(expected<T, up::errc> result) {
+  return std::move(result).transform_error([](up::errc error) -> std::string {
+    return up::error_message(error);
+  });
+}
+expected<T, std::string> checked<T>(expected<T, fs::errc> result) {
+  return std::move(result).transform_error([](fs::errc error) -> std::string {
+    return up::error_message(error);
+  });
+}
+expected<T, std::string> checked<T>(expected<T, up::LockError> result) {
+  return std::move(result).transform_error([](up::LockError error) -> std::string {
+    switch (error) {
+    case up::LockError::create_directory_failed:
+      return "cannot create manager directory";
+    case up::LockError::invalid_path:
+      return "manager lock path contains a NUL byte";
+    case up::LockError::open_failed:
+      return "cannot open manager lock";
+    case up::LockError::lock_failed:
+      return "cannot lock manager";
+    default:
+      return "cannot lock manager";
+    }
+  });
+}
+
+expected<void, std::string> run_tool(up::Manager& manager, std::string& tool, std::string channel, std::vector<std::string>& arguments) {
+  auto binary = ?checked(manager.which(tool, std::move(channel)));
+  auto result = up::execute(binary, arguments);
+  if (!result) {
+    switch (result.error()) {
+    case up::ExecuteError::invalid_argument:
+      return unexpected(std::format("cannot execute {}: path or argument contains a NUL byte", binary.view()));
+    case up::ExecuteError::native_failure(code):
+      return unexpected(std::format("cannot execute {}: {}", binary.view(), up::native_error_message(code)));
+    }
+  }
+  return unexpected(std::string("tool execution returned unexpectedly"));
+}
+
+expected<void, std::string> choose_default(up::Manager& manager, std::string& channel) {
+  auto before = ?checked(manager.state());
+  if (!before.at("toolchains").contains(channel)) {
+    if (up::linked_name(channel)) {
+      return unexpected(std::format("no linked toolchain named {}; register one with gtiup link {} PREFIX", channel, channel));
+    }
+    return checked(manager.install(channel, true));
+  }
+  auto lock = ?checked(up::Lock::Create(manager.home));
+  mut auto state = ?checked(manager.state());
+  if (!state.at("toolchains").contains(channel)) {
+    return unexpected(std::string("toolchain removed concurrently; retry"));
+  }
+  state.set("default", std::json::value(channel.clone()));
+  return checked(manager.save(state));
+}
+
+expected<void, std::string> uninstall(up::Manager& manager, std::string& channel) {
+  auto lock = ?checked(up::Lock::Create(manager.home));
+  mut auto state = ?checked(manager.state());
+  auto& records = state.at("toolchains");
+  if (records.contains(channel) && records.at(channel).contains("linked")) {
+    return unexpected(std::format("{} is a linked toolchain; remove it with gtiup unlink {}", channel, channel));
+  }
+  if (state.at("default").is_string() && state.at("default").as_string() == channel) {
+    return unexpected(std::string("select another default before uninstalling"));
+  }
+  if (!records.contains(channel)) {
+    return unexpected(std::string("toolchain is not installed"));
+  }
+  state.at_mut("toolchains").as_object_mut().erase(channel.view());
+  return checked(manager.save(state));
+}
+
+expected<void, std::string> collect(up::Manager& manager) {
+  auto lock = ?checked(up::Lock::Create(manager.home));
+  auto state = ?checked(manager.state());
+  mut std::set<std::string> active{};
+  for (auto& record : state.at("toolchains").as_object()) {
+    if (record.second.contains("directory")) {
+      if (!record.second.at("directory").is_string()) {
+        return unexpected(std::string("invalid toolchain directory in settings"));
+      }
+      active.insert(record.second.at("directory").as_string().clone());
+    }
+  }
+  auto store = manager.home / fs::path("toolchains");
+  if (!(?checked(fs::exists(store)))) {
+    return;
+  }
+  // Match only manager-owned content-addressed directories; linked prefixes and
+  // symlinks must never be collected.
+  auto managed = std::regex("^(preview|tip|nightly|v[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[0-9]+)?)-[0-9a-f]{64}$");
+  auto entries = ?checked(fs::directory_entries(store));
+  for (auto& entry : entries) {
+    if (?checked(fs::is_symlink(entry))) {
+      continue;
+    }
+    if (!(?checked(fs::is_directory(entry)))) {
+      continue;
+    }
+    auto name = entry.filename().string();
+    if (!active.contains(name) && managed.matches(name.view())) {
+      ?checked(fs::remove_all(entry));
+      std::println("Removed {}", name);
+    }
+  }
+  return;
+}
+
+expected<void, std::string> dispatch(std::vector<std::string>& argv) {
+  auto manager = ?checked(up::Manager::Create());
+  mut std::vector<std::string> args{};
+  for (mut std::size_t i = std::size_t(1); i < argv.size(); ++i) {
+    args.push_back(argv[i].clone());
+  }
+  if (!argv.empty()) {
+    auto invoked = fs::path(argv[std::size_t(0)].view()).filename().string();
+    if (invoked == "gti" || invoked == "gti_lsp") {
+      mut std::string channel{};
+      if (!args.empty() && !args[std::size_t(0)].empty() && args[std::size_t(0)][std::size_t(0)] == '+') {
+        auto requested = args[std::size_t(0)].substr(std::size_t(1));
+        channel = ?checked(up::selection(requested));
+        args.erase(std::size_t(0));
+      }
+      return run_tool(manager, invoked, std::move(channel), args);
+    }
+  }
+  if (args.empty() || args[std::size_t(0)] == "--help" || args[std::size_t(0)] == "-h") {
+    up::help();
+    return;
+  }
+  if (args[std::size_t(0)] == "--version") {
+    std::println("gtiup {}", gtiup::GTIUP_VERSION);
+    return;
+  }
+  auto command = args[std::size_t(0)].clone();
+  if (command == "self") {
+    if (args.size() != std::size_t(2) || args[std::size_t(1)] != "update") {
+      return unexpected(std::string("usage: gtiup self update"));
+    }
+    return checked(manager.self_update());
+  }
+  if (command == "self-install") {
+    if (args.size() != std::size_t(1) && (args.size() != std::size_t(3) || args[std::size_t(1)] != "--default-toolchain")) {
+      return unexpected(std::string("usage: gtiup self-install [--default-toolchain CHANNEL|none]"));
+    }
+    if (args.size() == std::size_t(3) && args[std::size_t(2)] != "none") {
+      auto selected = ?checked(up::installable(args[std::size_t(2)]));
+    }
+    ?checked(manager.bootstrap());
+    if (args.size() == std::size_t(3) && args[std::size_t(2)] != "none") {
+      ?checked(manager.install(args[std::size_t(2)], true));
+    }
+    return;
+  }
+  if (command == "update" && args.size() >= std::size_t(2) && args[std::size_t(1)] == "lsp") {
+    if (args.size() > std::size_t(3)) {
+      return unexpected(std::string("usage: gtiup update lsp [CHANNEL]"));
+    }
+    return checked(manager.update_lsp(args.size() == std::size_t(3) ? args[std::size_t(2)].clone() : std::string("")));
+  }
+  if (command == "install" || command == "update" || command == "default" || command == "uninstall") {
+    mut bool verbose = false;
+    if (command == "install" || command == "update") {
+      for (mut std::size_t i = std::size_t(1); i < args.size(); ++i) {
+        if (args[i] == "-v" || args[i] == "--verbose") {
+          verbose = true;
+          args.erase(i);
+          break;
+        }
+      }
+    }
+    bool with_lsp = command == "update" && args.size() == std::size_t(3) && args[std::size_t(2)] == "lsp";
+    if (!with_lsp && args.size() != std::size_t(2)) {
+      if (command == "update") {
+        return unexpected(std::string("usage: gtiup update [-v|--verbose] CHANNEL [lsp]"));
+      }
+      auto flags = command == "install" || command == "update" ? " [-v|--verbose]" : "";
+      return unexpected(std::format("usage: gtiup {}{} CHANNEL", command, flags));
+    }
+    auto channel = ?checked(up::selection(args[std::size_t(1)]));
+    if (command == "install" || command == "update") {
+      ?checked(manager.install(channel, false, verbose));
+      if (with_lsp) {
+        return checked(manager.update_lsp(std::move(channel)));
+      }
+      return;
+    }
+    if (command == "default") {
+      return choose_default(manager, channel);
+    }
+    return uninstall(manager, channel);
+  }
+  if (command == "link") {
+    if (args.size() != std::size_t(3)) {
+      return unexpected(std::string("usage: gtiup link NAME PREFIX"));
+    }
+    return checked(manager.link(args[std::size_t(1)], args[std::size_t(2)]));
+  }
+  if (command == "unlink") {
+    if (args.size() != std::size_t(2)) {
+      return unexpected(std::string("usage: gtiup unlink NAME"));
+    }
+    return checked(manager.unlink(args[std::size_t(1)]));
+  }
+  if (command == "which") {
+    if (args.size() != std::size_t(2)) {
+      return unexpected(std::string("usage: gtiup which gti|gti_lsp"));
+    }
+    auto path = ?checked(manager.which(args[std::size_t(1)]));
+    std::println(path.view());
+    return;
+  }
+  if (command == "run") {
+    if (args.size() < std::size_t(3)) {
+      return unexpected(std::string("usage: gtiup run CHANNEL TOOL [ARGS...]"));
+    }
+    mut std::vector<std::string> words{};
+    for (mut std::size_t i = std::size_t(3); i < args.size(); ++i) {
+      words.push_back(args[i].clone());
+    }
+    return run_tool(manager, args[std::size_t(2)], args[std::size_t(1)].clone(), words);
+  }
+  if (command == "list" && args.size() == std::size_t(1)) {
+    auto state = ?checked(manager.state());
+    for (auto& entry : state.at("toolchains").as_object()) {
+      auto& record = entry.second;
+      if (record.contains("linked")) {
+        std::println("{} linked {}", entry.first, record.at("linked").as_string());
+      } else {
+        if (!record.contains("tag") || !record.at("tag").is_string() || !record.contains("identity") || !record.at("identity").is_string()) {
+          return unexpected(std::string("invalid toolchain record in settings"));
+        }
+        std::println("{} {} {}", entry.first, record.at("tag").as_string(), record.at("identity").as_string());
+      }
+    }
+    return;
+  }
+  if (command == "show" && args.size() == std::size_t(1)) {
+    auto channel = ?checked(manager.selected());
+    auto tool = std::string("gti");
+    auto path = ?checked(manager.which(tool, channel.clone()));
+    std::println("{}\n{}", channel, path.view());
+    auto state = ?checked(manager.state());
+    if (!state.at("toolchains").contains(channel)) {
+      return unexpected(std::string("toolchain removed concurrently; retry"));
+    }
+    auto& record = state.at("toolchains").at(channel);
+    if (record.contains("lsp")) {
+      auto& lsp = record.at("lsp");
+      if (!lsp.is_object() || !lsp.contains("source") || !lsp.at("source").is_string()) {
+        return unexpected(std::string("invalid LSP record in settings"));
+      }
+      std::println("LSP component {}", lsp.at("source").as_string());
+    }
+    return;
+  }
+  if (command == "gc" && args.size() == std::size_t(1)) {
+    return collect(manager);
+  }
+  return unexpected(std::string("unknown command or invalid arguments; use gtiup --help"));
+}
+
+int main(int argc, std::vector<std::string> argv) {
+  auto result = dispatch(argv);
+  if (!result) {
+    auto message = std::format("gtiup: {}\n", result.error());
+    [[discard]] std::try_write_stderr(message.view());
+    return 1;
+  }
+  return 0;
+}

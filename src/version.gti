@@ -1,0 +1,5 @@
+export module gtiup.version;
+
+export namespace gtiup {
+  constexpr std::string_view GTIUP_VERSION = "0.7.0";
+}

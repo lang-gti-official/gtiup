@@ -1,6 +1,6 @@
 # gtiup
 
-A standalone C++ toolchain manager for [GTI](https://github.com/lang-gti-official/gti).
+A standalone toolchain manager for [GTI](https://github.com/lang-gti-official/gti).
 Install and select matching compiler, LSP, standard library, runtime and parser
 from **tip**, **nightly**, **beta**, **stable**, a pinned published version, or
 a local build you link. The former **preview** channel is retired.
@@ -93,6 +93,7 @@ gtiup install stable
 gtiup install 0.12.0          # a published immutable stable version
 gtiup install 0.13.0-beta.2  # a published beta version
 gtiup update nightly
+gtiup update tip lsp         # update tip, then its compatible language server
 gtiup list
 gtiup show
 gti +beta build
@@ -128,6 +129,8 @@ MiB, a percentage when the server supplies a size, and elapsed time. Redirected
 stderr gets concise stage messages without an animated progress line. This also
 applies to `gtiup self update`; compiler/LSP proxies and command results on stdout
 are unchanged.
+
+The GTI implementation accepts `gtiup update [-v|--verbose] CHANNEL lsp`. It updates the named compiler first, then looks up LSP compatibility against the active compiler on that channel. A failed compiler update stops the command. If only the LSP update fails, the compiler update stays installed and the command returns an error. Retry the LSP step with `gtiup update lsp CHANNEL`.
 
 With gtiup 0.4.0 or later, update the language server independently:
 
@@ -244,7 +247,20 @@ The plugin resolves the selected project's matching LSP and parser through
 managed-mode integration in the GTI plugin. See that repository's current setup
 instructions for its availability and configuration.
 
-## Development
+## Build the GTI manager
+
+The GTI implementation starts at `src/main.gti`. With a recent GTI toolchain and access to the official GTI package registry:
+
+```sh
+gti fetch
+gti build gtiup --release --locked --offline
+gti test helper-tests --release
+gti build gtiup-test --release --locked --offline
+```
+
+The release target uses the official endpoints. Only the separate test target accepts loopback fixture endpoints. See [the port tests](tests/README.md) for the independent CLI checks.
+
+## C++ bootstrap and existing release pipeline
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

@@ -1,0 +1,47 @@
+name: GTI manager tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  manager:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+          - runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev libcurl4-openssl-dev
+      - name: Bootstrap the released manager and compiler
+        env:
+          GTIUP_VERSION: v0.6.0
+        run: |
+          sh install.sh --default-toolchain none --no-modify-path
+          echo "$HOME/.gtiup/bin" >> "$GITHUB_PATH"
+          "$HOME/.gtiup/bin/gtiup" default tip
+      - name: Fetch locked package versions
+        env:
+          GTI_REGISTRY_TOKEN: ${{ secrets.GTI_REGISTRY_TOKEN }}
+        run: |
+          gti fetch
+          git diff --exit-code -- gti.lock
+      - name: Build the production manager
+        run: gti build gtiup --release --offline --locked
+      - name: Test the manager
+        run: |
+          gti test helper-tests --release --offline --locked
+          gti build gtiup-test --release --offline --locked
+          binary=$(find build/gti/release -type f -name gtiup-test)
+          python3 tests/test_critical.py --binary "$binary"
+      - name: Check the production entry point
+        run: |
+          binary=$(find build/gti/release -type f -name gtiup)
+          "$binary" --version
+          "$binary" --help | grep -F 'CHANNEL [lsp]'

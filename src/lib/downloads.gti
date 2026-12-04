@@ -1,0 +1,316 @@
+export module gtiup.lib.downloads;
+import std.http;
+import std.io;
+import std.cstdio;
+import std.filesystem;
+import std.string;
+import std.format;
+import std.charconv;
+import std.chrono;
+import libc;
+import gtiup.version;
+
+constexpr uint64_t download_limit = uint64_t(1024 * 1024 * 1024);
+constexpr uint64_t archive_limit = 4 * download_limit;
+
+namespace fs = std::filesystem;
+
+export namespace gtiup::lib {
+
+  enum class DownloadError {
+    transport(std::http::errc code),
+    http_status(uint32_t code),
+    open_file(std::io_errc code),
+    read_body(std::io_errc code),
+    write_file(std::io_errc code, uint64_t bytes_written),
+    close_file(std::io_errc code),
+  };
+
+  std::string error_message(std::io_errc& error) {
+    switch (error) {
+    case std::io_errc::end_of_file: return "unexpected end of file";
+    case std::io_errc::open_failed: return "cannot open file";
+    case std::io_errc::read_failed: return "read failed";
+    case std::io_errc::close_failed: return "close failed";
+    case std::io_errc::invalid_stream: return "invalid stream";
+    case std::io_errc::unsupported_mode: return "unsupported file mode";
+    case std::io_errc::write_failed: return "write failed";
+    case std::io_errc::seek_failed: return "seek failed";
+    case std::io_errc::flush_failed: return "flush failed";
+    case std::io_errc::would_block: return "operation would block";
+    case std::io_errc::timed_out: return "operation timed out";
+    case std::io_errc::connection_reset: return "connection reset";
+    case std::io_errc::broken_pipe: return "broken pipe";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(std::http::errc& error) {
+    switch (error) {
+    case std::http::errc::invalid_url: return "invalid URL";
+    case std::http::errc::invalid_header: return "invalid HTTP header";
+    case std::http::errc::unsupported_scheme: return "unsupported URL scheme";
+    case std::http::errc::name_resolution_failed: return "host name resolution failed";
+    case std::http::errc::connection_failed: return "connection failed";
+    case std::http::errc::tls_failed: return "TLS verification or handshake failed";
+    case std::http::errc::timeout: return "request timed out";
+    case std::http::errc::request_failed: return "HTTP request failed";
+    case std::http::errc::response_too_large: return "response exceeds size limit";
+    case std::http::errc::backend_unavailable: return "HTTP backend unavailable";
+    case std::http::errc::client_creation_failed: return "cannot initialize HTTPS client";
+    case std::http::errc::cancelled: return "request cancelled";
+    case std::http::errc::too_many_redirects: return "too many redirects";
+    case std::http::errc::redirect_rejected: return "redirect rejected";
+    default: return "unknown error";
+    }
+  }
+
+  std::string error_message(DownloadError& error) {
+    switch (error) {
+    case DownloadError::transport(code): return error_message(code);
+    case DownloadError::http_status(code): return std::format("HTTP status {}", code);
+    case DownloadError::open_file(code): return std::format("cannot write download: {}", error_message(code));
+    case DownloadError::read_body(code): return std::format("cannot read response body: {}", error_message(code));
+    case DownloadError::write_file(code, count): return std::format("cannot write download after {} bytes: {}", count, error_message(code));
+    case DownloadError::close_file(code): return std::format("cannot close download: {}", error_message(code));
+    }
+  }
+
+  void download_status(std::string_view message) {
+    auto text = std::format("gtiup: {}\n", message);
+    [[discard]] std::try_write_stderr(text.view());
+  }
+
+  bool download_stderr_is_terminal() {
+    return libc::isatty(c_int(2)) != c_int(0);
+  }
+
+  bool download_header_is(std::string_view name, std::string_view lowercase_name) {
+    if (name.size() != lowercase_name.size()) {
+      return false;
+    }
+
+    for (mut std::size_t i = 0; i < name.size(); i++) {
+      mut uint8_t byte = uint8_t(name[i]);
+      if (byte >= uint8_t(65) && byte <= uint8_t(90)) {
+        byte += uint8_t(32);
+      }
+      if (byte != uint8_t(lowercase_name[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Zero means the total is unknown. It is used only for the progress display.
+  uint64_t download_content_length(std::http::streaming_response& response) {
+    auto headers = response.headers();
+    mut bool found = false;
+    mut uint64_t total = 0;
+
+    for (auto& header : headers) {
+      if (download_header_is(header.name().view(), "transfer-encoding")) {
+        return uint64_t(0);
+      }
+
+      if (!download_header_is(header.name().view(), "content-length")) {
+        continue;
+      }
+      if (found) {
+        return uint64_t(0);
+      }
+      found = true;
+
+      auto text = header.value().view();
+      auto parsed = std::from_chars(text, total);
+      if (parsed.ec != std::parse_errc::none || parsed.position != text.size()) {
+        return uint64_t(0);
+      }
+    }
+
+    return total;
+  }
+
+  struct DownloadProgress {
+    mut bool terminal;
+    mut bool line = false;
+    mut std::size_t width = 0;
+    mut int64_t updated_ns = 0;
+    mut std::chrono::steady_time_point started = std::chrono::steady_time_point(std::chrono::nanoseconds(int64_t(0)));
+
+    DownloadProgress(bool enabled) : terminal(enabled) {
+      if (this.terminal) {
+        auto now = std::chrono::steady_clock::now();
+        if (now) {
+          this.started = std::move(now).value();
+        } else {
+          this.terminal = false;
+        }
+      }
+    }
+
+    void update(uint64_t received, uint64_t total) mut {
+      if (!this.terminal) {
+        return;
+      }
+
+      auto clock = std::chrono::steady_clock::now();
+      if (!clock) {
+        return;
+      }
+      auto now = std::move(clock).value();
+      auto elapsed = now.elapsed_since(this.started);
+      if (!elapsed) {
+        return;
+      }
+
+      int64_t elapsed_ns = elapsed.value().count();
+      if (this.line && elapsed_ns - this.updated_ns < int64_t(1000000000)) {
+        return;
+      }
+      this.updated_ns = elapsed_ns;
+
+      double received_mib = double(received) / double(1048576);
+      int64_t seconds = elapsed_ns / int64_t(1000000000);
+      mut std::string rendered{};
+
+      if (total > uint64_t(0)) {
+        double total_mib = double(total) / double(1048576);
+        mut double percent = double(received) / double(total) * double(100);
+        if (percent > double(100)) {
+          percent = double(100);
+        }
+        rendered = std::format("  {:.1f} / {:.1f} MiB ({:.0f}%) - {}s", received_mib, total_mib, percent, seconds);
+      } else {
+        rendered = std::format("  {:.1f} MiB - {}s", received_mib, seconds);
+      }
+
+      if (rendered.size() > this.width) {
+        this.width = rendered.size();
+      }
+
+      mut std::string output{"\r"};
+      output.append(rendered.view());
+      for (mut std::size_t i = rendered.size(); i < this.width; i++) {
+        output.push_back(' ');
+      }
+
+      [[discard]] std::try_write_stderr(output.view());
+      [[discard]] std::try_flush_stderr();
+      this.line = true;
+    }
+
+    void finish() mut {
+      if (this.line) {
+        [[discard]] std::try_write_stderr("\n");
+        [[discard]] std::try_flush_stderr();
+        this.line = false;
+      }
+    }
+  };
+
+  expected<uint64_t, DownloadError> download_body(mut std::http::streaming_response& response, mut std::FILE& output, mut DownloadProgress& progress, uint64_t total) {
+
+    mut std::byte_buffer storage{std::size_t(65536)};
+    mut auto scratch = storage.as_mutable_span();
+    mut uint64_t written_total = 0;
+
+    while (true) {
+      auto received = response.read_some(scratch);
+      if (!received) {
+        auto transport_error = response.last_error();
+        if (transport_error) {
+          return unexpected(DownloadError::transport(transport_error.value()));
+        }
+        return unexpected(DownloadError::read_body(received.error()));
+      }
+
+      std::size_t count = received.value();
+      if (count == std::size_t(0)) {
+        return written_total;
+      }
+
+      auto view = scratch.as_span();
+      auto chunk = view.first(count);
+      auto written = std::io::write_all(output, chunk);
+
+      if (!written) {
+        written_total += uint64_t(written.error().transferred);
+        progress.update(written_total, total);
+        return unexpected(DownloadError::write_file(written.error().code, written_total));
+      }
+
+      written_total += uint64_t(written.value());
+      progress.update(written_total, total);
+    }
+  }
+
+  expected<void, DownloadError> download(std::http::url& url, std::filesystem::path& target, uint64_t limit = uint64_t(1024 * 1024 * 1024), bool test = false, std::string_view label = "") {
+
+    auto created = std::http::client::create();
+    if (!created) {
+      return unexpected(DownloadError::transport(created.error()));
+    }
+    mut auto client = std::move(created).value();
+
+    mut auto request = std::http::request(std::http::method::get, url);
+
+    request.set_scheme_policy(test ? std::http::scheme_policy::http_and_https : std::http::scheme_policy::https_only);
+    request.set_redirect_policy(std::http::redirect_policy::secure);
+    request.set_redirect_limit(uint32_t(5));
+    request.set_connect_timeout_ms(uint64_t(20000));
+    request.set_timeout_ms(uint64_t(600000));
+    request.set_max_response_bytes(limit);
+
+    mut std::string user_agent{"gtiup/"};
+    user_agent.append(GTIUP_VERSION);
+
+    request.add_header("User-Agent", user_agent.view());
+
+    if (!label.empty()) {
+      auto message = std::format("Downloading {}...", label);
+      download_status(message.view());
+    }
+
+    mut DownloadProgress progress{
+      !label.empty() && download_stderr_is_terminal()
+    };
+
+    auto sent = client.send_stream(request);
+    if (!sent) {
+      return unexpected(DownloadError::transport(sent.error()));
+    }
+    mut auto response = std::move(sent).value();
+
+    if (response.status() >= uint32_t(400)) {
+      return unexpected(DownloadError::http_status(response.status()));
+    }
+
+    auto opened = std::fopen(target.view(), "wb");
+    if (!opened) {
+      return unexpected(DownloadError::open_file(opened.error()));
+    }
+    mut auto output = std::move(opened).value();
+
+    uint64_t total = download_content_length(response);
+    auto copied = download_body(response, *output, progress, total);
+
+    progress.finish();
+    auto closed = output->close();
+
+    if (!copied) {
+      return unexpected(copied.error());
+    }
+    if (!closed) {
+      return unexpected(DownloadError::close_file(closed.error()));
+    }
+
+    if (!label.empty()) {
+      auto message = std::format("Downloaded {} ({} bytes)", label, copied.value());
+      download_status(message.view());
+    }
+
+    return;
+  }
+
+}
