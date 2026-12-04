@@ -25,7 +25,13 @@ jobs:
         run: |
           sh install.sh --default-toolchain none --no-modify-path
           echo "$HOME/.gtiup/bin" >> "$GITHUB_PATH"
-          "$HOME/.gtiup/bin/gtiup" default tip
+          for delay in 0 5 15; do
+            sleep "$delay"
+            if "$HOME/.gtiup/bin/gtiup" default tip; then
+              exit 0
+            fi
+          done
+          exit 1
       - name: Restore locked packages offline
         run: |
           export GTI_PACKAGE_CACHE="$RUNNER_TEMP/gtiup-packages"
