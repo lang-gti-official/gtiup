@@ -729,6 +729,30 @@ struct Manager {
   void save(const Json &s) const {
     atomic_write(home / "settings.json", s.dump(2) + "\n");
   }
+  // Store directories are named TAG-PREFIX, where PREFIX is the shortest
+  // leading part of the content digest (at least five hex digits) that does
+  // not collide. A name is reused only when the settings record it as this
+  // exact compiler archive; any other existing directory, including an
+  // orphan of unknown identity, forces a longer prefix. The full digest
+  // always stays in the record, so the short name is cosmetic.
+  std::string store_directory(const std::string &tag, const std::string &digest,
+                              bool reuse) const {
+    const auto store = home / "toolchains";
+    const auto s = state();
+    for (std::size_t length = 5; length <= digest.size(); ++length) {
+      auto name = tag + "-" + digest.substr(0, length);
+      const auto target = store / name;
+      if (!fs::exists(target) && !fs::is_symlink(target))
+        return name;
+      if (!reuse)
+        continue;
+      for (const auto &record : s["toolchains"])
+        if (record.value("directory", "") == name && !record.contains("lsp") &&
+            record.value("sha256", "") == digest)
+          return name;
+    }
+    return tag + "-" + digest;
+  }
   std::string selected() const {
     auto override = env("GTIUP_TOOLCHAIN");
     if (!override.empty())
@@ -940,7 +964,7 @@ struct Manager {
         throw Error(rel.tag + " changed during download; retry");
     } else if (packaged_version != rel.version)
       throw Error("archive version mismatch");
-    auto directory = rel.tag + "-" + digest;
+    auto directory = store_directory(rel.tag, digest, true);
     status("Activating " + channel + "...");
     auto target = store / directory;
     if (fs::is_symlink(target))
@@ -1098,7 +1122,8 @@ struct Manager {
     // Include the original prefix identity so reusing one compatible LSP with
     // two toolchains cannot accidentally substitute the other's resources.
     atomic_write(tmp.path / "activation", base.filename().string() + "\n" + digest);
-    const auto directory = compiler_tag + "-" + sha256(tmp.path / "activation");
+    const auto directory =
+        store_directory(compiler_tag, sha256(tmp.path / "activation"), false);
     const auto target = home / "toolchains" / directory;
     if (fs::exists(target) || fs::is_symlink(target))
       throw Error("LSP activation directory already exists; run gtiup gc before retrying");
@@ -1442,7 +1467,7 @@ int main(int argc, char **argv) {
           active.insert(entry.at("directory").get<std::string>());
       auto store = manager.home / "toolchains";
       const std::regex managed(
-          R"(^(preview|tip|nightly|v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?)-[0-9a-f]{64}$)");
+          R"(^(preview|tip|nightly|v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?)-[0-9a-f]{5,64}$)");
       if (fs::exists(store))
         for (const auto &p : fs::directory_iterator(store))
           if (!p.is_symlink() && p.is_directory() &&

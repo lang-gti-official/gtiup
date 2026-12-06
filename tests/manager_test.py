@@ -755,6 +755,22 @@ class Manager(unittest.TestCase):
         self.package('v0.2.0'); self.run_cli('default','stable'); self.run_cli('uninstall','nightly')
         self.assertNotIn('nightly',self.state()['toolchains'])
 
+    def test_store_directories_use_short_collision_free_prefixes(self):
+        self.package(); self.run_cli('install', 'nightly')
+        record = self.state()['toolchains']['nightly']; store = self.home / 'toolchains'
+        self.assertEqual(record['directory'], 'nightly-' + record['sha256'][:5])
+        # A directory the settings do not vouch for is never reused under a short name.
+        state = self.state(); del state['toolchains']['nightly']
+        (self.home / 'settings.json').write_text(json.dumps(state))
+        self.run_cli('install', 'nightly')
+        longer = self.state()['toolchains']['nightly']['directory']
+        self.assertEqual(longer, 'nightly-' + record['sha256'][:6])
+        self.assertEqual(self.run_cli('run', 'nightly', 'gti').stdout.splitlines()[0], 'compiler')
+        # Short names are managed: gc removes the orphan and keeps the active one.
+        self.run_cli('gc')
+        self.assertFalse((store / record['directory']).exists())
+        self.assertTrue((store / longer).is_dir())
+
     def test_concurrent_installs_do_not_lose_selections(self):
         self.package('nightly'); self.package('v0.2.0')
         processes = [subprocess.Popen([TEST,'install',s],cwd=self.cwd,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE) for s in ('nightly','stable')]

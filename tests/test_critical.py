@@ -257,11 +257,23 @@ class CriticalTests(unittest.TestCase):
                 self.command('which', 'gti', code=1, cwd=child)
                 self.assertEqual(self.state_bytes(), old)
 
+    def test_short_store_names_never_reuse_unvouched_directories(self):
+        _, _, blob = self.release()
+        self.command('install', 'nightly')
+        orphan = self.installed_prefix()
+        settings = self.settings(); del settings['toolchains']['nightly']
+        (self.home / 'settings.json').write_text(json.dumps(settings))
+        self.command('install', 'nightly')
+        self.assertEqual(self.settings()['toolchains']['nightly']['directory'], 'nightly-' + digest(blob)[:6])
+        self.command('gc')
+        self.assertFalse(orphan.exists())
+        self.assertTrue(self.installed_prefix().is_dir())
+
     def test_install_and_idempotent_update_verify_disk_independently(self):
         base, asset, blob = self.release()
         self.command('default', 'nightly')
         record = self.settings()['toolchains']['nightly']
-        self.assertEqual(record, {'directory': 'nightly-' + digest(blob), 'tag': 'nightly', 'identity': BUILD,
+        self.assertEqual(record, {'directory': 'nightly-' + digest(blob)[:5], 'tag': 'nightly', 'identity': BUILD,
                                   'version': '1.2.3', 'sha256': digest(blob)})
         self.assertEqual(self.settings()['default'], 'nightly')
         prefix = self.installed_prefix()
