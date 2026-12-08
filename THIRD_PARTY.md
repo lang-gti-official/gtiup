@@ -1,12 +1,14 @@
 # Third-party software
 
-Builds pin and verify SHA256 checksums of nlohmann/json 3.12.0 (MIT),
-toml++ 3.4.0 (MIT),
-libarchive 3.8.11 (BSD and permissive component licenses), and, on Linux,
-curl 8.23.0 (curl license). Linux static builds also link Alpine's OpenSSL
-(Apache-2.0), zlib (zlib license), musl (MIT and permissive component licenses),
-and GCC runtime libraries (GPLv3 with the GCC Runtime Library Exception). macOS uses Apple's system libcurl,
-CommonCrypto, zlib and C++ runtime.
+Released managers include toml++ 3.4.0 (MIT) through the locked GTI `toml`
+package. Linux releases also statically link libarchive 3.8.11 (BSD and
+permissive component licenses), built from a checksum-pinned source archive, and
+Ubuntu's zlib (zlib license); they load the host's OpenSSL, libcurl and C++
+runtime. macOS releases use Apple's system libarchive, libcurl, CommonCrypto and
+C++ runtime.
+
+The unreleased C++ bootstrap additionally builds against nlohmann/json 3.12.0
+(MIT) and curl 8.23.0 (curl license).
 
 Each release includes combined upstream license texts in `LICENSES.txt` inside
 the archive and in a separate platform `.licenses.txt` download.

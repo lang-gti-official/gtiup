@@ -45,8 +45,11 @@ selection, or `--default-toolchain none` to update only the manager.
 For manual installation, download `gtiup-darwin-arm64` or `gtiup-linux-x64`, its
 `.sha256` and `.licenses.txt` from [Releases](https://github.com/lang-gti-official/gtiup/releases).
 Verify the SHA256, make the binary executable, and run `./gtiup-<platform> self-install`.
-Linux downloads are statically linked musl executables; macOS downloads use only
-Apple-provided system libraries. HTTPS uses the host's CA certificates.
+Downloads support the same hosts as the GTI toolchains: macOS 26 or later, and
+Linux with glibc 2.39 or later (Ubuntu 24.04). macOS downloads use only
+Apple-provided system libraries. Linux downloads need the host's OpenSSL 3,
+libstdc++ and libcurl, which installing `curl` provides on Ubuntu. HTTPS uses
+the host's CA certificates.
 
 The installer needs `curl` and `sha256sum` or `shasum`. The installed native
 manager performs HTTPS and archive extraction itself; it does not shell out to
@@ -260,7 +263,7 @@ gti build gtiup-test --release --locked --offline
 
 The release target uses the official endpoints. Only the separate test target accepts loopback fixture endpoints. See [the port tests](tests/README.md) for the independent CLI checks.
 
-## C++ bootstrap and existing release pipeline
+## C++ bootstrap
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -271,17 +274,19 @@ ctest --test-dir build --output-on-failure
 C++17, CMake 3.24+, zlib development files, and Python 3.9+ for tests are needed.
 Linux development builds also need OpenSSL development files. macOS uses its SDK
 libcurl and CommonCrypto. CMake downloads checksum-pinned JSON/libarchive sources
-and, on Linux, libcurl. `scripts/linux-static.sh` builds the release in Alpine;
+and, on Linux, libcurl. The bootstrap is tested but no longer released.
 `GTIUP_SANITIZERS=ON` enables ASan/UBSan for development validation.
 
 Tests use a separately compiled, loopback-only test client and temporary homes.
 The production binary contains no test endpoint override. CI checks both native
-platforms, static Linux packaging, shell syntax, and sanitizer runs. It never
+platforms, release packaging, shell syntax, and bootstrap sanitizer runs. It never
 checks out or builds the GTI compiler.
 
-To release: update the CMake project version through a PR, let gtiup CI pass,
-and tag that exact commit `vX.Y.Z`. The tag workflow rebuilds/tests the small
-manager, checks both platform inventories, generates provenance and creates an
+## Releases
+
+To release: raise the version in both `gti.toml` and `src/version.gti` through a
+PR. When CI passes on main and that version has no release yet, CI generates
+provenance, creates the `vX.Y.Z` tag on that commit, and publishes an
 immutable GitHub release. Existing releases are never overwritten. Toolchain
 nightly/beta/stable publication stays in the compiler repository.
 

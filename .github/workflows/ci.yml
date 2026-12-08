@@ -3,55 +3,99 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: gtiup-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  native:
+  manager:
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The oldest hosts the published GTI toolchains themselves support.
           - platform: linux-x64
             runner: ubuntu-24.04
           - platform: darwin-arm64
-            runner: macos-15
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 45
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PY'
-          import os,re
-          from pathlib import Path
-          version=re.search(r'project\(gtiup VERSION ([0-9.]+)',Path('CMakeLists.txt').read_text()).group(1)
-          assert os.environ['RELEASE_TAG']=='v'+version, 'Tag must match CMake project version'
-          PY
-      - name: Build and test static Linux manager
+      - name: Check that every version declaration agrees
+        run: python3 scripts/package.py --print-version
+      - name: Build the pinned static libarchive
         if: matrix.platform == 'linux-x64'
-        run: docker run --rm -v "$PWD:/work" -w /work alpine:3.23 sh scripts/linux-static.sh
-      - name: Build and test macOS manager
-        if: matrix.platform == 'darwin-arm64'
-        env:
-          # The macos-14 image is retired; keep the manager's macOS 14 floor.
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
-          test "$(uname -m)" = arm64
-          cmake -S . -B build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-mac --target gtiup gtiup-test --parallel 4
-          ctest --test-dir build-mac --output-on-failure
-          otool -L build-mac/gtiup > /tmp/gtiup-libraries.txt
-          cat /tmp/gtiup-libraries.txt
-          if grep -E '/opt/homebrew|/usr/local|/Users/' /tmp/gtiup-libraries.txt; then exit 1; fi
-          python3 scripts/package.py --build build-mac --platform darwin-arm64
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev zlib1g-dev ninja-build
+          sh scripts/linux-libarchive.sh "$RUNNER_TEMP/libarchive"
+          echo "LIBRARY_PATH=$RUNNER_TEMP/libarchive/lib" >> "$GITHUB_ENV"
+      - name: Install the published tip compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="gti-tip-$PLATFORM.tar.gz"
+          prefix="$RUNNER_TEMP/gti-tip"
+          mkdir -p "$prefix"
+          cd "$RUNNER_TEMP"
+          for asset in "$archive" "$archive.sha256" BUILD_ID; do
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+              "https://github.com/lang-gti-official/gti/releases/download/tip/$asset" -o "$asset"
+          done
+          read -r digest filename < "$archive.sha256"
+          [[ "$filename" == "$archive" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          shasum -a 256 -c "$archive.sha256"
+          tar -xzf "$archive" -C "$prefix"
+          cmp BUILD_ID "$prefix/share/gti/BUILD_ID"
+          "$prefix/bin/gti" --version
+          cat BUILD_ID
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Restore locked packages offline
+        run: |
+          export GTI_PACKAGE_CACHE="$RUNNER_TEMP/gtiup-packages"
+          echo "GTI_PACKAGE_CACHE=$GTI_PACKAGE_CACHE" >> "$GITHUB_ENV"
+          cp -R vendor/registry "$GTI_PACKAGE_CACHE"
+          gti fetch --offline
+          git diff --exit-code -- gti.lock
+      - name: Build the production manager
+        run: gti build gtiup --release --offline --locked --verbose
+      - name: Test the manager
+        run: |
+          gti test helper-tests --release --offline --locked
+          gti build gtiup-test --release --offline --locked --verbose
+          binary=$(find build/gti/release -type f -name gtiup-test)
+          python3 tests/test_critical.py --binary "$binary"
+      - name: Check the production binary's host requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=$(find build/gti/release -type f -name gtiup)
+          "$binary" --version
+          "$binary" --help | grep -F 'CHANNEL [lsp]'
+          # The loopback test hooks must never ship.
+          if grep -a -q GTIUP_TEST_SERVER "$binary"; then echo 'test hook in release binary' >&2; exit 1; fi
+          if [[ "$PLATFORM" == linux-x64 ]]; then
+            readelf -d "$binary" | grep NEEDED | tee needed.txt
+            if grep -vE 'lib(c|m|gcc_s|stdc\+\+|crypto)\.so|ld-linux' needed.txt; then
+              echo 'unexpected shared library' >&2; exit 1
+            fi
+          else
+            otool -L "$binary" | tail -n +2 | tee needed.txt
+            if grep -vE '^[[:space:]]+/(usr/lib|System)/' needed.txt; then
+              echo 'unexpected shared library' >&2; exit 1
+            fi
+            minimum=$(otool -l "$binary" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')
+            echo "minimum macOS $minimum"
+            [[ "${minimum%%.*}" -le 26 ]]
+          fi
+      - name: Package
+        run: |
+          python3 scripts/package.py --binary "$(find build/gti/release -type f -name gtiup)" \
+            --platform "$PLATFORM" --libarchive "$RUNNER_TEMP/libarchive"
       - name: Installer syntax
         run: sh -n install.sh
       - uses: actions/upload-artifact@v4
@@ -60,7 +104,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 14
-  sanitizer:
+  # The C++ predecessor is kept and tested, but no longer released.
+  bootstrap:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -72,44 +117,70 @@ jobs:
           ctest --test-dir build --output-on-failure
   gate:
     name: gtiup gate
-    needs: [native, sanitizer]
+    needs: [manager, bootstrap]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - env:
-          NATIVE: ${{ needs.native.result }}
-          SANITIZER: ${{ needs.sanitizer.result }}
-        run: test "$NATIVE" = success && test "$SANITIZER" = success
+          MANAGER: ${{ needs.manager.result }}
+          BOOTSTRAP: ${{ needs.bootstrap.result }}
+        run: test "$MANAGER" = success && test "$BOOTSTRAP" = success
+  # A main commit whose version has no release yet publishes it.
   publish:
     needs: [gate]
-    if: startsWith(github.ref, 'refs/tags/') && github.repository == 'lang-gti-official/gtiup'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'lang-gti-official/gtiup'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
+      - name: Decide whether this version needs a release
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(python3 scripts/package.py --print-version)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # A failed listing must fail the job, not look like a missing release.
+          released=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -Fxq -- "$tag" <<< "$released"; then
+            echo "$tag is already released"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # self update only moves forward, so an older version would strand users.
+          newest=$(printf '%s\n%s\n' "$released" "$tag" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          [[ "$newest" == "$tag" ]] || { echo "$tag is older than $newest" >&2; exit 1; }
+          echo "publish=true" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
+        if: steps.version.outputs.publish == 'true'
         with:
           pattern: gtiup-*-${{ github.sha }}
           path: dist
           merge-multiple: true
       - name: Verify exact platform inventory
+        if: steps.version.outputs.publish == 'true'
         run: |
-          test -f dist/gtiup-linux-x64
-          test -f dist/gtiup-darwin-arm64
+          for platform in linux-x64 darwin-arm64; do
+            test -s "dist/gtiup-$platform"
+            test -s "dist/gtiup-$platform.sha256"
+            test -s "dist/gtiup-$platform.licenses.txt"
+          done
           cd dist
           sha256sum --check ./*.sha256
       - uses: actions/attest-build-provenance@v3
+        if: steps.version.outputs.publish == 'true'
         with:
           subject-path: dist/gtiup-*
       - name: Publish immutable manager release
+        if: steps.version.outputs.publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo 'Release already exists; refusing to replace it'; exit 1
-          fi
-          gh release create "$RELEASE_TAG" dist/* --verify-tag --title "gtiup $RELEASE_TAG" --notes 'Standalone C++ GTI toolchain manager for nightly, beta, stable and linked local builds. No Python or GTI compiler required. See the repository README for installation and checksums.'
+          gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --latest --title "gtiup $RELEASE_TAG" \
+            --notes 'GTI toolchain manager, written in GTI, for tip, nightly, beta, stable and linked local builds. No Python or GTI compiler required. See the repository README for installation, supported hosts and checksums.'
