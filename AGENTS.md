@@ -21,3 +21,8 @@ Manager releases belong here. Compiler archives and release-status belong to
 lang-gti-official/gti. Never alter a compiler release or bypass its admission as
 part of a manager change. Manager CI gates only manager releases. Publish an
 immutable vX.Y.Z manager release only after its exact-source platform tests pass.
+
+Releases are the GTI manager. To release, raise the version in both `gti.toml`
+and `src/version.gti`; when that reaches main and CI passes, CI creates the tag
+and release. Do not push release tags by hand. The C++ bootstrap keeps its own
+CMake version and is not released.
