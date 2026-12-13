@@ -467,6 +467,67 @@ install(FILES VERSION DESTINATION lib RENAME libgti_runtime.a COMPONENT gti_tool
 
         return commit
 
+    def test_source_progress_and_verbose_update(self):
+        commit = self.source_repo()
+        script = self.root / 'source fixture' / 'CMakeLists.txt'
+        with script.open('a') as f:
+            f.write('message(STATUS "fixture stdout")\nmessage("fixture stderr")\n')
+        commit('1.2.3')
+        quiet = self.command('install', 'testpr', '--pr', '996')
+        self.assertIn('Installed testpr', quiet.stdout)
+        for stage in ('Fetching source', 'Checking out revision', 'Configuring GTI',
+                      'Compiling GTI', 'Installing toolchain'):
+            self.assertRegex(quiet.stderr, rf'gtiup: {stage}\.\.\. \d+s\n')
+            self.assertEqual(quiet.stderr.count(stage), 1)
+        self.assertIn('runs code from this revision', quiet.stderr)
+        self.assertIn('Verifying toolchain', quiet.stderr)
+        self.assertNotIn('fixture', quiet.stdout + quiet.stderr)
+        self.assertNotIn('HEAD is now', quiet.stderr)
+        commit('1.2.4')
+        verbose = self.command('update', '--verbose', 'testpr')
+        self.assertIn('fixture stdout', verbose.stdout)
+        self.assertIn('fixture stderr', verbose.stderr)
+        self.assertNotIn('Compiling GTI...', verbose.stderr)
+
+        before = self.state_bytes()
+        with script.open('a') as f:
+            f.write('string(REPEAT "x" 200000 noise)\nmessage(STATUS "discard me ${noise}")\n'
+                    'message(FATAL_ERROR "fixture configure failure")\n')
+        commit('1.2.5')
+        failure = self.command('update', 'testpr', code=1)
+        self.assertIn('Configuring GTI failed', failure.stderr)
+        self.assertIn('fixture configure failure', failure.stderr)
+        self.assertIn('--verbose', failure.stderr)
+        self.assertNotIn('discard me', failure.stderr)
+        self.assertLess(len(failure.stderr), 5000)
+        self.assertEqual(self.state_bytes(), before)
+        self.no_staging()
+
+    def test_source_terminal_timer(self):
+        commit = self.source_repo()
+        with (self.root / 'source fixture' / 'CMakeLists.txt').open('a') as f:
+            f.write('execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1.3)\n')
+        commit('1.2.3')
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        result = subprocess.run([BINARY, 'install', 'dev', '--branch', 'dev/next'],
+                                cwd=self.work, env=self.env, stdout=subprocess.PIPE,
+                                stderr=slave, timeout=30)
+        os.set_blocking(master, False)
+        output = bytearray()
+        while True:
+            try:
+                chunk = os.read(master, 8192)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, rb'Configuring GTI\.\.\. 0s\rgtiup: Configuring GTI\.\.\. [1-9]\d*s')
+        self.assertIn(b'Installed dev', result.stdout)
+
     def test_source_lifecycle(self):
         self.bootstrap()
         commit = self.source_repo()

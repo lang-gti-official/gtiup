@@ -1,6 +1,8 @@
 export module gtiup.lib.manager;
 import std;
 import std.process;
+import std.memory;
+import "../native/native.gti";
 import std.json;
 import libc;
 import std.environment;
@@ -146,6 +148,38 @@ export namespace gtiup::lib {
   for <E> concept std::from<manager_errc, E> requires described_error<E> {
     manager_errc from(E error) {
       return manager_errc::detail(error_message(error));
+    }
+  };
+
+  // Preserve exact argv boundaries, including paths containing whitespace.
+  class BuildStep {
+    mut std::string words{};
+    mut bool valid = true;
+
+  public:
+    BuildStep(std::string_view program) {
+      this.arg(program);
+    }
+
+    void arg(std::string_view value) mut {
+      for (auto c : value) {
+        if (c == '\0') { this.valid = false; return; }
+      }
+      this.words.append(value);
+      this.words.push_back('\0');
+    }
+
+    expected<void, manager_errc> run(std::string_view stage, bool verbose) {
+      if (!this.valid) { return unexpected(manager_errc::unsafe_path); }
+      std::string label{stage};
+      unsafe {
+        if (manager_run_stage(label.c_string(), std::c_string_bytes(this.words.c_string()),
+                              c_size_t(this.words.size()), verbose ? 1 : 0) != 0) {
+          auto hint = verbose ? "" : "; retry with --verbose for full output";
+          return unexpected(manager_errc::detail(std::format("{} failed{}", stage, hint)));
+        }
+      }
+      return;
     }
   };
 
@@ -773,16 +807,16 @@ export namespace gtiup::lib {
       return unexpected(manager_errc::detail(std::string("expected --pr NUMBER, --branch NAME or --commit SHA (7-40 lowercase hex digits)")));
     }
 
-    static expected<void, manager_errc> compile_source(fs::path& repo, fs::path& build, fs::path& prefix, std::string& sha) {
-      mut std::process::command checkout{"git"};
+    static expected<void, manager_errc> compile_source(fs::path& repo, fs::path& build, fs::path& prefix, std::string& sha, bool verbose) {
+      mut BuildStep checkout{"git"};
       checkout.arg("-C");
       checkout.arg(repo.view());
       checkout.arg("checkout");
       checkout.arg("--detach");
       checkout.arg(sha.view());
-      ?run_step(checkout, "git checkout");
+      ?checkout.run("Checking out revision", verbose);
 
-      mut std::process::command configure{"cmake"};
+      mut BuildStep configure{"cmake"};
       configure.arg("-S");
       configure.arg(repo.view());
       configure.arg("-B");
@@ -790,9 +824,9 @@ export namespace gtiup::lib {
       configure.arg("-DCMAKE_BUILD_TYPE=Release");
       configure.arg("-G");
       configure.arg("Ninja");
-      ?run_step(configure, "CMake configure (requires Git, CMake, Ninja and matching LLVM)");
+      ?configure.run("Configuring GTI", verbose);
 
-      mut std::process::command compile{"cmake"};
+      mut BuildStep compile{"cmake"};
       compile.arg("--build");
       compile.arg(build.view());
       compile.arg("--parallel");
@@ -801,16 +835,16 @@ export namespace gtiup::lib {
       compile.arg("gti");
       compile.arg("gti_lsp");
       compile.arg("gti_tree_sitter");
-      ?run_step(compile, "GTI build");
+      ?compile.run("Compiling GTI", verbose);
 
-      mut std::process::command install{"cmake"};
+      mut BuildStep install{"cmake"};
       install.arg("--install");
       install.arg(build.view());
       install.arg("--prefix");
       install.arg(prefix.view());
       install.arg("--component");
       install.arg("gti_toolchain");
-      ?run_step(install, "GTI install");
+      ?install.run("Installing toolchain", verbose);
       return;
     }
 
@@ -848,6 +882,7 @@ export namespace gtiup::lib {
           return unexpected(manager_errc::detail(std::format("{} already names another toolchain; choose another name", name)));
         }
       }
+      status(std::format("Resolving {} {}", kind, ref));
       auto requested = ?source_ref(kind, ref);
       auto store = home / fs::path("toolchains");
       ?fs::create_directories(store);
@@ -873,7 +908,7 @@ export namespace gtiup::lib {
         init.arg("--quiet");
         init.arg(repo.view());
         ?run_step(init, "git init");
-        mut std::process::command fetch_source{"git"};
+        mut BuildStep fetch_source{"git"};
         fetch_source.arg("-C");
         fetch_source.arg(repo.view());
         fetch_source.arg("fetch");
@@ -881,9 +916,10 @@ export namespace gtiup::lib {
         fetch_source.arg("--depth=1");
         fetch_source.arg("https://github.com/lang-gti-official/gti.git");
         fetch_source.arg(sha.view());
-        ?run_step(fetch_source, "git fetch");
+        ?fetch_source.run("Fetching source", verbose);
         auto staged = tmp.path / fs::path("stage");
-        ?compile_source(repo, tmp.path / fs::path("build"), staged, sha);
+        ?compile_source(repo, tmp.path / fs::path("build"), staged, sha, verbose);
+        status(std::string("Verifying toolchain..."));
         version = ?validate_source(staged, name);
         if (version != trim(?read_text(repo / fs::path("VERSION"), uint64_t(256)))) {
           return unexpected(manager_errc::invalid_metadata);

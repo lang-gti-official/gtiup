@@ -62,5 +62,6 @@ export extern "C" {
 }
 
 export extern "C" {
+  c_int manager_run_stage(c_string stage, const uint8_t* words, c_size_t size, c_int verbose);
   c_int manager_exec(c_string path, const uint8_t* words, c_size_t size);
 }

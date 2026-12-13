@@ -206,6 +206,12 @@ gtiup list
 gtiup list --verbose         # full commit hashes
 ```
 
+Source installs and updates show each stage and its elapsed time on stderr.
+In a terminal the timer refreshes once a second. Redirected logs get one line
+per stage. A failed stage prints the last 4 KiB of combined output. Use
+`gtiup install --verbose pr996 --pr 996` or `gtiup update -v pr996` to stream
+the full Git and CMake output instead.
+
 **Only install or update source revisions you trust.** These commands execute
 the selected revision's build scripts and binaries as your user. PRs can
 contain code from forks. Source builds are outside the release verification
