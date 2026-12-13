@@ -234,7 +234,7 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     bool with_lsp = command == "update" && args.size() == std::size_t(3) && args[std::size_t(2)] == "lsp";
     if (!with_lsp && args.size() != std::size_t(2)) {
       if (command == "update") {
-        return unexpected(std::string("usage: gtiup update [-v|--verbose] CHANNEL [lsp]"));
+        return unexpected(std::string("usage: gtiup update [-v|--verbose] CHANNEL [lsp] or gtiup update [-v|--verbose] NAME"));
       }
       auto flags = command == "install" || command == "update" ? " [-v|--verbose]" : "";
       return unexpected(std::format("usage: gtiup {}{} CHANNEL", command, flags));

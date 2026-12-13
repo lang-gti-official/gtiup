@@ -938,28 +938,25 @@ export namespace gtiup::lib {
   }
 
   void help() {
-    constexpr std::string_view message = std::concat!( {
-    " — GTI toolchain manager\n",
-    "  self-install [--default-toolchain CHANNEL|none]\n",
-    "  self update\n",
-    "  install [-v|--verbose] CHANNEL\n",
-    "  install [-v|--verbose] NAME (--pr NUMBER | --commit SHA | --branch BRANCH)\n",
-    "  update [-v|--verbose] CHANNEL|NAME [lsp]\n",
-    "  delete CHANNEL|NAME  (reclaim unshared managed files)\n",
-    "  uninstall CHANNEL|NAME  (keep files until gc)\n",
-    "  default CHANNEL|NAME\n",
-    "  link NAME PREFIX | unlink NAME\n",
-    "  update lsp [CHANNEL]\n",
-    "  list [-v|--verbose] | show | which gti|gti_lsp | gc\n",
-    "  run CHANNEL|NAME gti|gti_lsp [ARGS...]\n",
-    "Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N ",
-      "(preview is retired)\n",
-    "Source builds run code from GitHub. Only install and update trusted revisions.\n",
-    "Linked toolchains: an existing install prefix registered with ",
-      "gtiup link; never updated or deleted by gtiup\n",
-    "Project selection: nearest gti-toolchain or gti-toolchain.toml; override: ",
-      "GTIUP_TOOLCHAIN or gti +CHANNEL\n",
-  } );
+    constexpr std::string_view message = R"help( — GTI toolchain manager
+  self-install [--default-toolchain CHANNEL|none]
+  self update
+  install [-v|--verbose] CHANNEL
+  install [-v|--verbose] NAME (--pr NUMBER | --commit SHA | --branch BRANCH)
+  update [-v|--verbose] CHANNEL [lsp]
+  update [-v|--verbose] NAME  (source builds include the LSP)
+  delete CHANNEL|NAME  (reclaim unshared managed files)
+  uninstall CHANNEL|NAME  (keep files until gc)
+  default CHANNEL|NAME
+  link NAME PREFIX | unlink NAME
+  update lsp [CHANNEL]
+  list [-v|--verbose] | show | which gti|gti_lsp | gc
+  run CHANNEL|NAME gti|gti_lsp [ARGS...]
+Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N (preview is retired)
+Source builds run code from GitHub. Only install and update trusted revisions.
+Linked toolchains: an existing install prefix registered with gtiup link; never updated or deleted by gtiup
+Project selection: nearest gti-toolchain or gti-toolchain.toml; override: GTIUP_TOOLCHAIN or gti +CHANNEL
+)help";
     std::print("gtiup ");
     std::print(GTIUP_VERSION);
     std::println(message);

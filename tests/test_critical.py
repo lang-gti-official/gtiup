@@ -696,6 +696,12 @@ install(FILES VERSION DESTINATION lib RENAME libgti_runtime.a COMPONENT gti_tool
         self.assertEqual(self.settings()['toolchains']['nightly']['lsp']['run_id'], 42)
         self.no_staging()
 
+    def test_update_help_distinguishes_channels_and_source_builds(self):
+        help_text = self.command('--help').stdout
+        self.assertIn('update [-v|--verbose] CHANNEL [lsp]', help_text)
+        self.assertIn('update [-v|--verbose] NAME', help_text)
+        self.assertIn('gtiup update [-v|--verbose] NAME', self.command('update', code=1).stderr)
+
     def test_combined_update_installs_tip_then_its_compatible_lsp(self):
         self.release(tag='tip')
         self.lsp_release()
