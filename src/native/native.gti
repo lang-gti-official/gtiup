@@ -36,12 +36,10 @@ export expected<std::filesystem::path, std::filesystem::errc> executable_path() 
 
 export expected<std::string, std::filesystem::errc> mkdtemp(std::string& pattern) {
   unsafe {
-    auto raw = gti_mkdtemp(pattern.c_string());
-    if (raw == nullptr) {
+    auto copied = std::string::try_from_c_string(gti_mkdtemp(pattern.c_string()));
+    if (!copied && copied.error() == std::c_string_errc::null_pointer) {
       return unexpected(std::filesystem::errc::io_error);
     }
-
-    auto copied = std::string::try_from_c_string(raw);
     if (!copied) {
       return unexpected(std::filesystem::errc::out_of_memory);
     }

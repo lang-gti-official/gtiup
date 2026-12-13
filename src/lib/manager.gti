@@ -1,5 +1,6 @@
 export module gtiup.lib.manager;
 import std;
+import std.process;
 import std.json;
 import libc;
 import std.environment;
@@ -375,6 +376,21 @@ export namespace gtiup::lib {
         if (!entry.second.is_object()) {
           return false;
         }
+        if (entry.second.contains("source_kind")) {
+          auto& record = entry.second;
+          if (record.contains("linked") || !linked_name(entry.first) ||
+              !record.at("source_kind").is_string() ||
+              !record.contains("source_ref") || !record.at("source_ref").is_string() ||
+              !record.contains("version") || !record.at("version").is_string() ||
+              !record.contains("identity") || !record.at("identity").is_string() ||
+              !matches(record.at("identity").as_string(), "^[0-9a-f]{40}$") ||
+              !record.contains("directory") || !record.at("directory").is_string() ||
+              record.at("directory").as_string() != std::format("source-{}-{}", host(), record.at("identity").as_string())) {
+            return false;
+          }
+          auto& kind = record.at("source_kind").as_string();
+          if (kind != "commit" && kind != "branch" && kind != "pr") { return false; }
+        }
         if (entry.second.contains("linked") && !entry.second.at("linked").is_string()) {
           return false;
         }
@@ -609,6 +625,9 @@ export namespace gtiup::lib {
         if (!s.at("toolchains").at(name).is_object()) {
           return unexpected(manager_errc::invalid_settings);
         }
+        if (s.at("toolchains").at(name).contains("source_kind")) {
+          return unexpected(manager_errc::detail(std::string("name already used by a source toolchain")));
+        }
         if (s.at("toolchains").at(name).contains("linked")) {
           if (!s.at("toolchains").at(name).at("linked").is_string()) {
             return unexpected(manager_errc::invalid_settings);
@@ -693,6 +712,195 @@ export namespace gtiup::lib {
       result.append("...");
       result.append(to.view());
       return result;
+    }
+
+    // Only explicit source commands may execute build scripts. Project files
+    // select an already installed prefix and never trigger a source build.
+    static expected<void, manager_errc> run_step(std::process::command& cmd, std::string_view step) {
+      auto result = cmd.run();
+      if (!result || !result.value().success()) {
+        return unexpected(manager_errc::detail(std::format("{} failed; check prerequisites and the output above", step)));
+      }
+      return;
+    }
+
+    // Resolve a moving ref before downloading the tree. An unchanged
+    // toolchain only needs a ref lookup, even when several names share it.
+    static expected<std::string, manager_errc> resolve_source(std::string& requested) {
+      if (!requested.starts_with("refs/")) { return requested.clone(); }
+      mut std::process::command git{"git"};
+      git.arg("ls-remote");
+      git.arg("--exit-code");
+      git.arg("--refs");
+      git.arg("https://github.com/lang-gti-official/gti.git");
+      git.arg(requested.view());
+      mut std::process::output_options options{};
+      options.timeout_ms = 60000;
+      auto result = git.output(options);
+      if (!result || !result.value().success()) {
+        return unexpected(manager_errc::detail(std::format("cannot resolve {} in lang-gti-official/gti; check Git and the requested revision", requested)));
+      }
+      auto line = trim(std::string(result.value().stdout_text()));
+      auto sha = line.substr(0, 40);
+      if (!matches(sha, "^[0-9a-f]{40}$") || line != std::format("{}\t{}", sha, requested)) {
+        return unexpected(manager_errc::invalid_metadata);
+      }
+      return std::move(sha);
+    }
+
+    expected<std::string, manager_errc> source_ref(std::string& kind, std::string& ref) {
+      if (kind == "pr" && matches(ref, "^[1-9][0-9]{0,14}$")) {
+        return std::format("refs/pull/{}/head", ref);
+      }
+      if (kind == "branch" && matches(ref, "^[A-Za-z0-9_][A-Za-z0-9_./-]{0,254}$")) {
+        auto branch = std::format("refs/heads/{}", ref);
+        mut std::process::command check{"git"};
+        check.arg("check-ref-format");
+        check.arg(branch.view());
+        ?run_step(check, "git branch validation");
+        return std::move(branch);
+      }
+      if (kind == "commit" && matches(ref, "^[0-9a-f]{7,40}$")) {
+        if (ref.size() == 40) { return ref.clone(); }
+        // Git's upload protocol requires the full object name.
+        auto commit = ?document(std::format("{}/commits/{}", urls.api.string(), ref));
+        auto sha = ?text_field(commit, "sha");
+        if (matches(sha, "^[0-9a-f]{40}$") && sha.starts_with(ref.view())) {
+          return std::move(sha);
+        }
+        return unexpected(manager_errc::detail(std::string("GitHub did not resolve the requested commit prefix")));
+      }
+      return unexpected(manager_errc::detail(std::string("expected --pr NUMBER, --branch NAME or --commit SHA (7-40 lowercase hex digits)")));
+    }
+
+    static expected<void, manager_errc> compile_source(fs::path& repo, fs::path& build, fs::path& prefix, std::string& sha) {
+      mut std::process::command checkout{"git"};
+      checkout.arg("-C");
+      checkout.arg(repo.view());
+      checkout.arg("checkout");
+      checkout.arg("--detach");
+      checkout.arg(sha.view());
+      ?run_step(checkout, "git checkout");
+
+      mut std::process::command configure{"cmake"};
+      configure.arg("-S");
+      configure.arg(repo.view());
+      configure.arg("-B");
+      configure.arg(build.view());
+      configure.arg("-DCMAKE_BUILD_TYPE=Release");
+      configure.arg("-G");
+      configure.arg("Ninja");
+      ?run_step(configure, "CMake configure (requires Git, CMake, Ninja and matching LLVM)");
+
+      mut std::process::command compile{"cmake"};
+      compile.arg("--build");
+      compile.arg(build.view());
+      compile.arg("--parallel");
+      compile.arg("4");
+      compile.arg("--target");
+      compile.arg("gti");
+      compile.arg("gti_lsp");
+      compile.arg("gti_tree_sitter");
+      ?run_step(compile, "GTI build");
+
+      mut std::process::command install{"cmake"};
+      install.arg("--install");
+      install.arg(build.view());
+      install.arg("--prefix");
+      install.arg(prefix.view());
+      install.arg("--component");
+      install.arg("gti_toolchain");
+      ?run_step(install, "GTI install");
+      return;
+    }
+
+    static expected<std::string, manager_errc> validate_source(fs::path& prefix, std::string& name) {
+      auto version = trim(?read_text(prefix / fs::path("share/gti/VERSION"), uint64_t(256)));
+      if (!matches(version, "^[0-9]+\\.[0-9]+\\.[0-9]+$")) {
+        return unexpected(manager_errc::invalid_metadata);
+      }
+      std::string_view paths[3] = {"share/gti/stdlib/prelude.gti", "share/gti/parser/gti.so", "lib/libgti_runtime.a"};
+      for (auto path : paths) {
+        if (!(?fs::is_regular_file(prefix / fs::path(path)))) {
+          return unexpected(manager_errc::detail(std::format("incomplete GTI install: missing {}", path)));
+        }
+      }
+      std::string_view tools[2] = {"gti", "gti_lsp"};
+      for (auto tool : tools) {
+        auto executable = ?linked_tool(prefix, std::string(tool), name);
+        if ((?manager_version(executable)) != std::format("{} {}", tool, version)) {
+          return unexpected(manager_errc::detail(std::format("{} version mismatch", tool)));
+        }
+      }
+      return std::move(version);
+    }
+
+    expected<void, manager_errc> install_source(std::string& name, std::string& kind, std::string& ref, bool verbose) {
+      if (!linked_name(name) || name == "lsp") {
+        return unexpected(manager_errc::invalid_linked_name);
+      }
+      auto lock = ?Lock::Create(home);
+      mut auto s = ?state();
+      if (s.at("toolchains").contains(name)) {
+        auto& previous = s.at("toolchains").at(name);
+        if (!previous.contains("source_kind") || (?text_field(previous, "source_kind")) != kind ||
+            (?text_field(previous, "source_ref")) != ref) {
+          return unexpected(manager_errc::detail(std::format("{} already names another toolchain; choose another name", name)));
+        }
+      }
+      auto requested = ?source_ref(kind, ref);
+      auto store = home / fs::path("toolchains");
+      ?fs::create_directories(store);
+      if (?fs::is_symlink(store)) { return unexpected(manager_errc::unsafe_path); }
+      auto tmp = ?Temp::Create(store);
+      auto repo = tmp.path / fs::path("repo");
+      auto sha = ?resolve_source(requested);
+      auto directory = std::format("source-{}-{}", host(), sha);
+      auto target = store / fs::path(directory.view());
+      if (?fs::is_symlink(target)) { return unexpected(manager_errc::unsafe_path); }
+      mut std::string version{};
+      if (?fs::exists(target)) {
+        auto marker = target / fs::path("gtiup-source-id");
+        if ((?fs::is_symlink(marker)) || !(?fs::is_regular_file(marker)) ||
+            (?read_text(marker, uint64_t(128))) != directory) {
+          return unexpected(manager_errc::unsafe_path);
+        }
+        version = ?validate_source(target, name);
+      } else {
+        status(std::format("Building {} from {} (runs code from this revision)", name, sha));
+        mut std::process::command init{"git"};
+        init.arg("init");
+        init.arg("--quiet");
+        init.arg(repo.view());
+        ?run_step(init, "git init");
+        mut std::process::command fetch_source{"git"};
+        fetch_source.arg("-C");
+        fetch_source.arg(repo.view());
+        fetch_source.arg("fetch");
+        fetch_source.arg("--no-tags");
+        fetch_source.arg("--depth=1");
+        fetch_source.arg("https://github.com/lang-gti-official/gti.git");
+        fetch_source.arg(sha.view());
+        ?run_step(fetch_source, "git fetch");
+        auto staged = tmp.path / fs::path("stage");
+        ?compile_source(repo, tmp.path / fs::path("build"), staged, sha);
+        version = ?validate_source(staged, name);
+        if (version != trim(?read_text(repo / fs::path("VERSION"), uint64_t(256)))) {
+          return unexpected(manager_errc::invalid_metadata);
+        }
+        ?atomic_write(staged / fs::path("gtiup-source-id"), directory);
+        ?fs::rename(staged, target);
+      }
+      mut auto record = std::json::value::object();
+      record.set("directory", std::json::value(directory.clone()));
+      record.set("source_kind", std::json::value(kind.clone()));
+      record.set("source_ref", std::json::value(ref.clone()));
+      record.set("identity", std::json::value(sha.clone()));
+      record.set("version", std::json::value(version.clone()));
+      s.at_mut("toolchains").set(name.view(), std::move(record));
+      ?save(s);
+      std::println("Installed {} {} ({})", name, version, build_label(sha, verbose));
+      return;
     }
 
     expected<void, manager_errc> install(std::string& requested, bool set_default = false, bool verbose = false) {
@@ -827,6 +1035,9 @@ export namespace gtiup::lib {
       mut auto record = s.at("toolchains").at(channel).clone();
       if (record.contains("linked")) {
         return unexpected(manager_errc::detail(std::format("{} is a linked toolchain; gtiup never updates it. Rebuild its prefix instead", channel)));
+      }
+      if (record.contains("source_kind")) {
+        return unexpected(manager_errc::detail(std::string("source toolchains update the LSP with the compiler")));
       }
       auto base = (?which(std::string("gti"), channel.clone())).parent_path().parent_path();
       auto compatibility_file = base / fs::path("share/gti/LSP_COMPATIBILITY.json");

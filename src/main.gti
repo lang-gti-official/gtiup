@@ -72,52 +72,88 @@ expected<void, std::string> choose_default(up::Manager& manager, std::string& ch
   return checked(manager.save(state));
 }
 
-expected<void, std::string> uninstall(up::Manager& manager, std::string& channel) {
+// Only manager store entries are eligible. A linked prefix can itself point
+// inside the store, including through a symlink outside it.
+expected<bool, std::string> reclaimable(fs::path& store, std::string& name, std::json::object& state, std::string_view excluding) {
+  bool source = std::regex("^source-(darwin-arm64|linux-x64)-[0-9a-f]{40}$").matches(name.view());
+  if (!source && !std::regex_match(name.view(), std::regex("^(preview|tip|nightly|v[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[0-9]+)?)-[0-9a-f]{5,64}$"))) {
+    return false;
+  }
+  auto entry = store / fs::path(name.view());
+  if ((?checked(fs::is_symlink(entry))) || !(?checked(fs::is_directory(entry)))) {
+    return false;
+  }
+  if (source) {
+    auto marker = entry / fs::path("gtiup-source-id");
+    if ((?checked(fs::is_symlink(marker))) || !(?checked(fs::is_regular_file(marker)))) { return false; }
+    auto content = up::read(marker, uint64_t(128));
+    if (!content || content.value() != name) { return false; }
+  }
+  auto root = ?checked(fs::canonical(entry));
+  for (auto& item : state.at("toolchains").as_object()) {
+    if (item.first.view() == excluding) { continue; }
+    if (item.second.contains("directory")) {
+      auto& directory = item.second.at("directory");
+      if (!directory.is_string()) { return unexpected(std::string("invalid toolchain directory in settings")); }
+      if (directory.as_string() == name) { return false; }
+    }
+    if (item.second.contains("linked")) {
+      auto linked = fs::path(item.second.at("linked").as_string().view());
+      if (?checked(fs::exists(linked))) {
+        auto real = ?checked(fs::canonical(linked));
+        if (up::contains(root, real)) { return false; }
+      }
+    }
+  }
+  return true;
+}
+
+expected<void, std::string> uninstall(up::Manager& manager, std::string& channel, bool reclaim) {
   auto lock = ?checked(up::Lock::Create(manager.home));
   mut auto state = ?checked(manager.state());
-  auto& records = state.at("toolchains");
-  if (records.contains(channel) && records.at(channel).contains("linked")) {
-    return unexpected(std::format("{} is a linked toolchain; remove it with gtiup unlink {}", channel, channel));
+  if (!state.at("toolchains").contains(channel)) {
+    return unexpected(std::string("toolchain is not installed"));
   }
   if (state.at("default").is_string() && state.at("default").as_string() == channel) {
     return unexpected(std::string("select another default before uninstalling"));
   }
-  if (!records.contains(channel)) {
-    return unexpected(std::string("toolchain is not installed"));
+  auto store = manager.home / fs::path("toolchains");
+  mut std::string remove{};
+  {
+    auto& record = state.at("toolchains").at(channel);
+    if (record.contains("linked")) {
+      if (!reclaim) {
+        return unexpected(std::format("{} is a linked toolchain; remove it with gtiup unlink {}", channel, channel));
+      }
+    } else if (reclaim) {
+      if (!record.contains("directory") || !record.at("directory").is_string() || (?checked(fs::is_symlink(store)))) {
+        return unexpected(std::string("unsafe toolchain store or directory"));
+      }
+      auto& directory = record.at("directory").as_string();
+      if (?reclaimable(store, directory, state, channel.view())) { remove = directory.clone(); }
+    }
   }
   state.at_mut("toolchains").as_object_mut().erase(channel.view());
-  return checked(manager.save(state));
+  ?checked(manager.save(state));
+  if (!remove.empty()) {
+    ?checked(fs::remove_all(store / fs::path(remove.view())));
+    std::println("Deleted {} ({})", channel, remove);
+  } else {
+    std::println("Removed registration for {}; files retained", channel);
+  }
+  return;
 }
 
 expected<void, std::string> collect(up::Manager& manager) {
   auto lock = ?checked(up::Lock::Create(manager.home));
   auto state = ?checked(manager.state());
-  mut std::set<std::string> active{};
-  for (auto& record : state.at("toolchains").as_object()) {
-    if (record.second.contains("directory")) {
-      if (!record.second.at("directory").is_string()) {
-        return unexpected(std::string("invalid toolchain directory in settings"));
-      }
-      active.insert(record.second.at("directory").as_string().clone());
-    }
-  }
   auto store = manager.home / fs::path("toolchains");
-  if (!(?checked(fs::exists(store)))) {
-    return;
-  }
-  // Match only manager-owned content-addressed directories; linked prefixes and
-  // symlinks must never be collected.
-  auto managed = std::regex("^(preview|tip|nightly|v[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[0-9]+)?)-[0-9a-f]{5,64}$");
+  if (?checked(fs::is_symlink(store))) { return unexpected(std::string("unsafe toolchain store")); }
+  if (!(?checked(fs::exists(store)))) { return; }
   auto entries = ?checked(fs::directory_entries(store));
   for (auto& entry : entries) {
-    if (?checked(fs::is_symlink(entry))) {
-      continue;
-    }
-    if (!(?checked(fs::is_directory(entry)))) {
-      continue;
-    }
     auto name = entry.filename().string();
-    if (!active.contains(name) && managed.matches(name.view())) {
+    if (?reclaimable(store, name, state, "")) {
       ?checked(fs::remove_all(entry));
       std::println("Removed {}", name);
     }
@@ -177,7 +213,7 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     }
     return checked(manager.update_lsp(args.size() == std::size_t(3) ? args[std::size_t(2)].clone() : std::string("")));
   }
-  if (command == "install" || command == "update" || command == "default" || command == "uninstall") {
+  if (command == "install" || command == "update" || command == "default" || command == "uninstall" || command == "delete") {
     mut bool verbose = false;
     if (command == "install" || command == "update") {
       for (mut std::size_t i = std::size_t(1); i < args.size(); ++i) {
@@ -188,16 +224,36 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
         }
       }
     }
+    if (command == "install" && args.size() == 4) {
+      auto& option = args[2];
+      if (option != "--pr" && option != "--branch" && option != "--commit") {
+        return unexpected(std::string("usage: gtiup install NAME (--pr NUMBER | --branch NAME | --commit SHA)"));
+      }
+      return checked(manager.install_source(args[1], option.substr(2), args[3], verbose));
+    }
     bool with_lsp = command == "update" && args.size() == std::size_t(3) && args[std::size_t(2)] == "lsp";
     if (!with_lsp && args.size() != std::size_t(2)) {
       if (command == "update") {
-        return unexpected(std::string("usage: gtiup update [-v|--verbose] CHANNEL [lsp]"));
+        return unexpected(std::string("usage: gtiup update [-v|--verbose] CHANNEL [lsp] or gtiup update [-v|--verbose] NAME"));
       }
       auto flags = command == "install" || command == "update" ? " [-v|--verbose]" : "";
       return unexpected(std::format("usage: gtiup {}{} CHANNEL", command, flags));
     }
     auto channel = ?checked(up::selection(args[std::size_t(1)]));
     if (command == "install" || command == "update") {
+      if (command == "update" && up::linked_name(channel)) {
+        auto state = ?checked(manager.state());
+        if (state.at("toolchains").contains(channel)) {
+          auto& item = state.at("toolchains").at(channel);
+          if (item.contains("source_kind")) {
+            if (item.at("source_kind").as_string() == "commit") {
+              std::println("{} is pinned to {}", channel, item.at("identity").as_string());
+              return;
+            }
+            return checked(manager.install_source(channel, item.at("source_kind").as_string(), item.at("source_ref").as_string(), verbose));
+          }
+        }
+      }
       ?checked(manager.install(channel, false, verbose));
       if (with_lsp) {
         return checked(manager.update_lsp(std::move(channel)));
@@ -207,7 +263,7 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     if (command == "default") {
       return choose_default(manager, channel);
     }
-    return uninstall(manager, channel);
+    return uninstall(manager, channel, command == "delete");
   }
   if (command == "link") {
     if (args.size() != std::size_t(3)) {
@@ -239,17 +295,38 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     }
     return run_tool(manager, args[std::size_t(2)], args[std::size_t(1)].clone(), words);
   }
-  if (command == "list" && args.size() == std::size_t(1)) {
+  if (command == "list") {
+    bool verbose = args.size() == 2 && (args[1] == "-v" || args[1] == "--verbose");
+    if (args.size() != 1 && !verbose) { return unexpected(std::string("usage: gtiup list [-v|--verbose]")); }
     auto state = ?checked(manager.state());
     for (auto& entry : state.at("toolchains").as_object()) {
       auto& record = entry.second;
+      bool selected = state.at("default").is_string() && state.at("default").as_string() == entry.first;
+      auto marker = selected ? " (default)" : "";
       if (record.contains("linked")) {
-        std::println("{} linked {}", entry.first, record.at("linked").as_string());
+        std::println("{} linked {}{}", entry.first, record.at("linked").as_string(), marker);
       } else {
-        if (!record.contains("tag") || !record.at("tag").is_string() || !record.contains("identity") || !record.at("identity").is_string()) {
-          return unexpected(std::string("invalid toolchain record in settings"));
+        if (!record.contains("identity") || !record.at("identity").is_string()) {
+          return unexpected(std::string("invalid toolchain identity in settings"));
         }
-        std::println("{} {} {}", entry.first, record.at("tag").as_string(), record.at("identity").as_string());
+        auto identity = up::Manager::build_label(record.at("identity").as_string(), verbose);
+        auto version = record.contains("version") && record.at("version").is_string() ? record.at("version").as_string().clone() : std::string("-");
+        if (record.contains("source_kind")) {
+          auto& kind = record.at("source_kind").as_string();
+          auto& ref = record.at("source_ref").as_string();
+          auto label = kind == "pr" ? std::format("PR #{}", ref) : kind == "commit" ? std::string("commit (pinned)") : std::format("branch {}", ref);
+          std::println("{} {} {} {}{}", entry.first, version, identity, label, marker);
+        } else {
+          if (!record.contains("tag") || !record.at("tag").is_string()) {
+            return unexpected(std::string("invalid toolchain record in settings"));
+          }
+          auto& tag = record.at("tag").as_string();
+          if (up::rolling(tag)) {
+            std::println("{} {} {}{}", entry.first, version, identity, marker);
+          } else {
+            std::println("{} {}{}", entry.first, tag, marker);
+          }
+        }
       }
     }
     return;

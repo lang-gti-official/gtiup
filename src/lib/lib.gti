@@ -326,9 +326,13 @@ export namespace gtiup::lib {
         return unexpected(Sha256Error::invalid_path);
       }
     }
+    return hash_path(path);
+  }
+
+  expected<std::string, Sha256Error> hash_path(std::string& path) {
     mut c_int status = 0;
     unsafe {
-      auto digest = manager_sha256_file(path.c_string(), &status);
+      auto result = std::string::try_from_c_string(manager_sha256_file(path.c_string(), &status));
       if (status == 1) {
         return unexpected(Sha256Error::open_failed);
       }
@@ -341,11 +345,10 @@ export namespace gtiup::lib {
       if (status == 4) {
         return unexpected(Sha256Error::update_failed);
       }
-      if (status != 0 || digest == nullptr) {
+      if (status != 0 || (!result && result.error() == std::c_string_errc::null_pointer)) {
         return unexpected(Sha256Error::finalization_failed);
       }
       // The native thread-local result is copied before another call can replace it.
-      auto result = std::string::try_from_c_string(digest);
       if (!result) {
         return unexpected(Sha256Error::out_of_memory);
       }
@@ -461,9 +464,8 @@ export namespace gtiup::lib {
     Endpoints() {}
 
     static expected<Endpoints, errc> Create() {
-      mut Endpoints e{};
-
 #ifdef GTIUP_TESTING
+      mut Endpoints e{};
       auto server = ?env("GTIUP_TEST_SERVER").transform_error([](std::environment::errc error) -> errc { return errc::environment_error; });
       if (server && !server.value().empty()) {
         if (!std::regex_match(server.value().view(), std::regex("^http://127\\.0\\.0\\.1:[0-9]+$"))) {
@@ -477,8 +479,10 @@ export namespace gtiup::lib {
         e.status = base / "status";
         e.test = true;
       }
-#endif
       return std::move(e);
+#else
+      return Endpoints();
+#endif
     }
   };
 
@@ -884,14 +888,14 @@ export namespace gtiup::lib {
     auto text = binary.string();
     mut c_int error = 0;
     unsafe {
-      auto raw = manager_probe_version(text.c_string(), &error);
-      if (raw == nullptr) {
+      auto result = std::string::try_from_c_string(manager_probe_version(text.c_string(), &error));
+      if (!result && result.error() == std::c_string_errc::null_pointer) {
         if (error == 2) { return unexpected(version_error::timed_out); }
         if (error == 3) { return unexpected(version_error::output_limit); }
         if (error == 4) { return unexpected(version_error::unsuccessful_exit); }
         return unexpected(version_error::probe_failed);
       }
-      auto copied = ?std::string::try_from_c_string(raw).transform_error([](std::c_string_errc error) -> version_error { return version_error::out_of_memory; });
+      auto copied = ?std::move(result).transform_error([](std::c_string_errc error) -> version_error { return version_error::out_of_memory; });
       return trim(std::move(copied));
     }
   }
@@ -934,25 +938,25 @@ export namespace gtiup::lib {
   }
 
   void help() {
-    constexpr std::string_view message = std::concat!( {
-    " — GTI toolchain manager\n",
-    "  self-install [--default-toolchain CHANNEL|none]\n",
-    "  self update\n",
-    "  install [-v|--verbose] CHANNEL\n",
-    "  update [-v|--verbose] CHANNEL [lsp]\n",
-    "  uninstall CHANNEL\n",
-    "  default CHANNEL|NAME\n",
-    "  link NAME PREFIX | unlink NAME\n",
-    "  update lsp [CHANNEL]\n",
-    "  list | show | which gti|gti_lsp | gc\n",
-    "  run CHANNEL|NAME gti|gti_lsp [ARGS...]\n",
-    "Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N ",
-      "(preview is retired)\n",
-    "Linked toolchains: an existing install prefix registered with ",
-      "gtiup link; never updated or deleted by gtiup\n",
-    "Project selection: nearest gti-toolchain or gti-toolchain.toml; override: ",
-      "GTIUP_TOOLCHAIN or gti +CHANNEL\n",
-  } );
+    constexpr std::string_view message = R"help( — GTI toolchain manager
+  self-install [--default-toolchain CHANNEL|none]
+  self update
+  install [-v|--verbose] CHANNEL
+  install [-v|--verbose] NAME (--pr NUMBER | --commit SHA | --branch BRANCH)
+  update [-v|--verbose] CHANNEL [lsp]
+  update [-v|--verbose] NAME  (source builds include the LSP)
+  delete CHANNEL|NAME  (reclaim unshared managed files)
+  uninstall CHANNEL|NAME  (keep files until gc)
+  default CHANNEL|NAME
+  link NAME PREFIX | unlink NAME
+  update lsp [CHANNEL]
+  list [-v|--verbose] | show | which gti|gti_lsp | gc
+  run CHANNEL|NAME gti|gti_lsp [ARGS...]
+Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N (preview is retired)
+Source builds run code from GitHub. Only install and update trusted revisions.
+Linked toolchains: an existing install prefix registered with gtiup link; never updated or deleted by gtiup
+Project selection: nearest gti-toolchain or gti-toolchain.toml; override: GTIUP_TOOLCHAIN or gti +CHANNEL
+)help";
     std::print("gtiup ");
     std::print(GTIUP_VERSION);
     std::println(message);

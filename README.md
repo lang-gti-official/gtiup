@@ -2,13 +2,12 @@
 
 A standalone toolchain manager for [GTI](https://github.com/lang-gti-official/gti).
 Install and select matching compiler, LSP, standard library, runtime and parser
-from **tip**, **nightly**, **beta**, **stable**, a pinned published version, or
-a local build you link. The former **preview** channel is retired.
+from **tip**, **nightly**, **beta**, **stable**, a pinned published version,
+a named source build or a local build you link. The former **preview** channel is retired.
 
 The manager has its own builds, tests, version numbers and GitHub downloads.
-It does not build GTI or LLVM. Installing or running the released manager needs
-neither Python nor a compiler. Python is used only by this repository's tests
-and release packaging.
+Using published toolchains needs neither Python nor a compiler. Building a
+toolchain from source requires the selected revision's build dependencies.
 
 ## Install
 
@@ -169,7 +168,7 @@ channel = "nightly"
 ```
 
 `channel` accepts `nightly`, `beta`, `stable`, a published pinned version such
-as `0.3.0-beta.2`, or the name of a linked toolchain. Comments and standard TOML string syntax work.
+as `0.3.0-beta.2`, or the name of a source or linked toolchain. Comments and standard TOML string syntax work.
 Only `toolchain.channel` is supported: settings such as Rustup's `components`,
 `targets`, `profile`, or `path` are rejected rather than silently ignored.
 
@@ -189,10 +188,64 @@ in `~/.gtiup/bin` are manager proxies which execute the selected real binary
 with its original resource location. Selection never downloads implicitly.
 The compiler itself does not call gtiup.
 
-`gtiup uninstall CHANNEL` removes a selection (select another default first).
-Updates and uninstall retain immutable old directories for running compiler/LSP
-processes. Close those processes before explicitly running `gtiup gc` to reclaim
-unreferenced toolchains. Unmanaged directories are retained.
+## Build a named toolchain from GitHub
+
+Use a PR head to test a change before it reaches tip, a branch for ongoing
+development, or a pinned commit to compare two compiler revisions.
+
+```sh
+gtiup install pr996 --pr 996
+gtiup install development --branch main
+gtiup install baseline --commit 8bb697c4b
+gti +pr996 build
+gti +baseline build
+gtiup default development
+gtiup update development
+gtiup update pr996
+gtiup list
+gtiup list --verbose         # full commit hashes
+```
+
+**Only install or update source revisions you trust.** These commands execute
+the selected revision's build scripts and binaries as your user. PRs can
+contain code from forks. Source builds are outside the release verification
+process. Opening a project or running a proxy never starts a build.
+
+The source is always [lang-gti-official/gti](https://github.com/lang-gti-official/gti).
+PR numbers select the contributor's head commit. PR and branch updates follow
+the current head only when explicitly requested. Commit hashes accept 7–40
+lowercase hexadecimal digits. Short hashes need GitHub API access to resolve
+the full hash. Updating a commit reports the pin and leaves it unchanged.
+Names follow the linked-toolchain rules below, with `lsp` also reserved.
+Choose a new name to compare two builds side by side.
+
+Install Git, CMake, Ninja, a C++ compiler and the LLVM/Clang development
+packages required by that revision. Set `LLVM_DIR` if CMake needs help finding
+LLVM. The revision must support GTI's CMake Release build, the `gti`, `gti_lsp`
+and `gti_tree_sitter` targets and the `gti_toolchain` install component.
+Older revisions with different build requirements can fail.
+
+gtiup stages a shallow checkout and build under its own home. It checks the
+compiler, language server, runtime, parser, standard library and version before
+switching the name. A failure leaves the old selection intact. The temporary
+checkout and build tree are cleaned up. Names at the same commit on the same
+host share one installed prefix. Source builds update their LSP together with
+the compiler. Installing a name leaves the default unchanged.
+
+## Remove toolchains and free disk space
+
+```sh
+gtiup list                    # first field is the name, (default) marks the default
+gtiup default tip             # if the one being removed is currently the default
+gtiup delete pr996            # remove the name and its unshared managed prefix
+gtiup uninstall development  # remove a managed name but keep its files until gc
+gtiup gc                      # reclaim old builds left by updates or uninstall
+```
+
+Close running compilers and language servers using those versions before
+`delete` or `gc`. Deleting a linked name only forgets the registration.
+Shared installs stay on disk while another name still uses them. Use
+`gtiup unlink NAME` to explicitly unregister a linked toolchain.
 
 ## Use a local build
 

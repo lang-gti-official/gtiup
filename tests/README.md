@@ -33,3 +33,9 @@ PATH). Before a network-capable command the suite verifies that
 without `GTIUP_TESTING` is supplied. No real releases or GitHub credentials are
 needed. Synthetic compiler/LSP fixtures run under host Python; synthetic manager
 update fixtures are shell scripts, not alternative builds of the GTI assertions.
+
+Source toolchain tests use real Git, CMake and Ninja with a tiny local CMake
+package. Git permits only the file transport during these cases, and the
+abbreviated commit lookup uses the loopback server. The tests exercise
+selection, updates, rollback, shared builds, deletion and garbage collection
+without building the compiler or touching the user's toolchains.

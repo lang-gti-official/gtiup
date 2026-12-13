@@ -425,6 +425,166 @@ class CriticalTests(unittest.TestCase):
         self.assertEqual(record['version'], '1.10.0')
         self.assertNotIn('/api/releases/tags/v1.9.0', self.server.requests)
 
+    def source_repo(self):
+        # Real Git and CMake, with a tiny package and no network access.
+        # Only the file transport is allowed even if URL rewriting fails.
+        repo = self.root / 'source fixture'
+        repo.mkdir()
+        self.env.update(PATH=os.environ['PATH'], GIT_ALLOW_PROTOCOL='file',
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='1',
+                        GIT_CONFIG_KEY_0=f'url.{repo.as_uri()}.insteadOf',
+                        GIT_CONFIG_VALUE_0='https://github.com/lang-gti-official/gti.git')
+
+        def git(*args):
+            return subprocess.check_output(['git', '-C', repo, *args],
+                                           env=self.env, text=True).strip()
+
+        git('init', '-q', '-b', 'dev/next')
+        git('config', 'user.name', 'Fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        (repo / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.20)
+project(fixture NONE)
+foreach(tool IN ITEMS gti gti_lsp)
+  add_custom_target(${tool})
+  install(PROGRAMS ${tool} DESTINATION bin COMPONENT gti_toolchain)
+endforeach()
+add_custom_target(gti_tree_sitter)
+install(FILES VERSION DESTINATION share/gti COMPONENT gti_toolchain)
+install(FILES VERSION DESTINATION share/gti/stdlib RENAME prelude.gti COMPONENT gti_toolchain)
+install(FILES VERSION DESTINATION share/gti/parser RENAME gti.so COMPONENT gti_toolchain)
+install(FILES VERSION DESTINATION lib RENAME libgti_runtime.a COMPONENT gti_toolchain)
+''')
+
+        def commit(version, broken=False):
+            (repo / 'VERSION').write_text(version + '\n')
+            for tool_name in ('gti', 'gti_lsp'):
+                label = 'wrong' if broken and tool_name == 'gti_lsp' else tool_name
+                (repo / tool_name).write_text(f'#!/bin/sh\necho "{label} {version}"\n')
+            git('add', '.')
+            git('commit', '-qm', version)
+            git('update-ref', 'refs/pull/996/head', 'HEAD')
+            return git('rev-parse', 'HEAD')
+
+        return commit
+
+    def test_source_lifecycle(self):
+        self.bootstrap()
+        commit = self.source_repo()
+        first = commit('1.2.3')
+        self.command('install', 'pr996', '--pr', '996')
+        self.assertIsNone(self.settings()['default'])
+        self.command('default', 'pr996')
+        self.assertEqual(self.command('--version', binary=self.home / 'bin/gti').stdout, 'gti 1.2.3\n')
+        self.server.put('/api/commits/' + first[:9], {'sha': first})
+        self.command('install', 'baseline', '--commit', first[:9])
+        self.command('install', 'next', '--branch', 'dev/next')
+        listed = self.command('list').stdout
+        for label in ('PR #996 (default)', 'branch dev/next', 'commit (pinned)', first[:7]):
+            self.assertIn(label, listed)
+        self.assertIn(first, self.command('list', '--verbose').stdout)
+        self.assertEqual(len(list((self.home / 'toolchains').iterdir())), 1)
+        self.command('delete', 'pr996', code=1)
+        self.command('install', 'next', '--pr', '996', code=1)
+        self.command('link', 'next', self.prefix(), code=1)
+        self.command('update', 'lsp', 'next', code=1)
+        self.command('update', 'baseline')
+        second = commit('1.2.4')
+        self.command('update', 'pr996')
+        self.command('update', 'next')
+        records = self.settings()['toolchains']
+        self.assertEqual(records['baseline']['identity'], first)
+        self.assertEqual(records['next']['identity'], second)
+        self.assertEqual(records['pr996']['identity'], second)
+        self.assertEqual(self.command('+next', '--version', binary=self.home / 'bin/gti_lsp').stdout, 'gti_lsp 1.2.4\n')
+        self.assertEqual(self.command('run', 'baseline', 'gti', '--version').stdout, 'gti 1.2.3\n')
+        (self.work / 'gti-toolchain.toml').write_text('[toolchain]\nchannel = "baseline"\n')
+        self.assertEqual(self.command('--version', binary=self.home / 'bin/gti').stdout, 'gti 1.2.3\n')
+        self.command('default', 'baseline')
+        before = self.state_bytes()
+        commit('1.2.5', broken=True)
+        self.command('update', 'next', code=1)
+        self.assertEqual(self.state_bytes(), before)
+        self.no_staging()
+        shared = self.home / 'toolchains' / records['next']['directory']
+        self.command('delete', 'pr996')
+        self.assertTrue(shared.is_dir())
+        self.command('delete', 'next')
+        self.assertFalse(shared.exists())
+        self.assertEqual(list(self.settings()['toolchains']), ['baseline'])
+
+    def test_source_prior_revision_collection(self):
+        commit = self.source_repo()
+        first = commit('1.0.0')
+        self.command('install', 'dev', '--branch', 'dev/next')
+        target = self.home / 'toolchains' / f'source-{PLATFORM}-{first}'
+        second = commit('1.0.1')
+        self.command('update', 'dev')
+        self.assertTrue(target.is_dir())
+        self.command('gc')
+        self.assertFalse(target.exists())
+        current = self.home / 'toolchains' / f'source-{PLATFORM}-{second}'
+        self.assertTrue(current.is_dir())
+        self.command('uninstall', 'dev')
+        self.assertTrue(current.is_dir())
+        self.command('gc')
+        self.assertFalse(current.exists())
+        self.no_staging()
+
+    def test_source_prefix_must_be_managed(self):
+        sha = self.source_repo()('1.0.0')
+        outside = self.prefix()
+        target = self.home / 'toolchains' / f'source-{PLATFORM}-{sha}'
+        target.parent.mkdir(parents=True)
+        target.symlink_to(outside, target_is_directory=True)
+        self.command('install', 'dev', '--commit', sha, code=1)
+        self.command('gc')
+        self.assertTrue(target.is_symlink())
+        self.assertTrue((outside / 'bin/gti').exists())
+        self.assertIsNone(self.state_bytes())
+        self.no_staging()
+
+    def test_source_gc_and_link_safety(self):
+        commit = self.source_repo()
+        sha = commit('1.0.0')
+        self.command('install', 'local', '--commit', sha)
+        directory = self.home / 'toolchains' / self.settings()['toolchains']['local']['directory']
+        self.command('link', 'alias', directory)
+        self.command('delete', 'local')
+        self.command('gc')
+        self.assertTrue(directory.is_dir())
+        self.command('delete', 'alias')
+        self.assertTrue(directory.is_dir())
+        unowned = directory.parent / ('source-' + PLATFORM + '-' + 'f' * 40)
+        unowned.mkdir()
+        self.command('gc')
+        self.assertFalse(directory.exists())
+        self.assertTrue(unowned.exists())
+        self.no_staging()
+
+    def test_source_invalid_inputs(self):
+        self.source_repo()
+        self.server.put('/api/commits/abcdef0', {'sha': '1' * 40})
+        for args in [('tip', '--pr', '1'), ('x', '--pr', '0'), ('x', '--pr', '1;true'),
+                     ('x', '--branch', '../no'), ('x', '--branch', '--all'),
+                     ('x', '--commit', 'not-a-sha'), ('x', '--commit', 'abcdef0'),
+                     ('x', '--pr', '999'), ('x', '--branch', 'missing')]:
+            with self.subTest(args=args):
+                self.command('install', *args, code=1)
+                self.assertIsNone(self.state_bytes())
+                self.no_staging()
+
+    def test_delete_managed_and_linked(self):
+        self.release()
+        self.command('install', 'nightly')
+        target = self.installed_prefix()
+        outside = self.prefix()
+        self.command('link', 'dev', outside)
+        self.command('delete', 'dev')
+        self.assertTrue((outside / 'bin/gti').exists())
+        self.command('delete', 'nightly')
+        self.assertFalse(target.exists())
+        self.command('delete', 'missing', code=1)
+
     def test_gc_only_removes_unreferenced_managed_directories(self):
         self.release()
         self.command('default', 'nightly')
@@ -535,6 +695,12 @@ class CriticalTests(unittest.TestCase):
         self.assertEqual((new / 'bin/gti_lsp').read_bytes(), tool('new-lsp'))
         self.assertEqual(self.settings()['toolchains']['nightly']['lsp']['run_id'], 42)
         self.no_staging()
+
+    def test_update_help_distinguishes_channels_and_source_builds(self):
+        help_text = self.command('--help').stdout
+        self.assertIn('update [-v|--verbose] CHANNEL [lsp]', help_text)
+        self.assertIn('update [-v|--verbose] NAME', help_text)
+        self.assertIn('gtiup update [-v|--verbose] NAME', self.command('update', code=1).stderr)
 
     def test_combined_update_installs_tip_then_its_compatible_lsp(self):
         self.release(tag='tip')
