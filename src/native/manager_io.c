@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +103,107 @@ static int64_t monotonic_ms(void) {
   if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
+/* Source builds can run for minutes and emit arbitrary amounts of text.
+   Drain both streams continuously and retain just the last 4 KiB on failure.
+   Only the child gets redirected. The manager's own diagnostics stay live. */
+static int wait_stage(pid_t pid, int fd, const char *stage) {
+  char tail[4096];
+  size_t used = 0;
+  int status = 0, reaped = 0, failed = 0;
+  int live = isatty(STDERR_FILENO);
+  int64_t start = monotonic_ms(), seconds = 0;
+  fprintf(stderr, "gtiup: %s...%s", stage, live ? " 0s" : "");
+  fflush(stderr);
+  while (!reaped || fd >= 0) {
+    int64_t now = monotonic_ms();
+    if (start >= 0 && now >= start && (now - start) / 1000 != seconds) {
+      seconds = (now - start) / 1000;
+      if (live) fprintf(stderr, "\rgtiup: %s... %llds", stage, (long long)seconds);
+    }
+    struct pollfd input = {fd, POLLIN, 0};
+    int ready = poll(&input, 1, reaped ? 0 : 200);
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready < 0 || (input.revents & (POLLERR | POLLNVAL))) { failed = 1; break; }
+    if (ready > 0) {
+      char chunk[sizeof tail];
+      ssize_t n = read(fd, chunk, sizeof chunk);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) { failed = 1; break; }
+      if (!n) {
+        close(fd);
+        fd = -1;
+      } else {
+        size_t keep = sizeof tail - (size_t)n;
+        if (used > keep) {
+          memmove(tail, tail + used - keep, keep);
+          used = keep;
+        }
+        memcpy(tail + used, chunk, (size_t)n);
+        used += (size_t)n;
+      }
+    } else if (reaped) break; /* A background process may still own the pipe. */
+    if (!reaped) {
+      pid_t done = waitpid(pid, &status, WNOHANG);
+      if (done < 0 && errno != EINTR) { failed = 1; break; }
+      reaped = done == pid;
+    }
+  }
+  if (fd >= 0) close(fd);
+  if (!reaped) {
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  }
+  int64_t end = monotonic_ms();
+  if (start >= 0 && end >= start) seconds = (end - start) / 1000;
+  failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+  if (live) fprintf(stderr, "\rgtiup: %s...", stage);
+  fprintf(stderr, " %llds%s\n", (long long)seconds, failed ? " (failed)" : "");
+  if (failed && used) {
+    fwrite(tail, 1, used, stderr);
+    if (tail[used - 1] != '\n') fputc('\n', stderr);
+  }
+  return failed;
+}
+
+extern char **environ;
+int manager_run_stage(const char *stage, const uint8_t *words, size_t size, int verbose) {
+  if (!stage || !words || !size || !words[0] || words[size - 1]) return 1;
+  size_t count = 0;
+  for (size_t i = 0; i < size; i++) if (!words[i]) count++;
+  char **argv = calloc(count + 1, sizeof(*argv));
+  if (!argv) return 1;
+  size_t arg = 0;
+  for (size_t i = 0; i < size; i++)
+    if (!i || !words[i - 1]) argv[arg++] = (char *)words + i;
+
+  pid_t pid;
+  int output[2], error;
+  posix_spawn_file_actions_t actions;
+  if (verbose) {
+    error = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+  } else {
+    if (pipe(output)) { free(argv); return 1; }
+    error = posix_spawn_file_actions_init(&actions);
+    if (!error) {
+      error = posix_spawn_file_actions_addclose(&actions, output[0]);
+      if (!error) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+      if (!error) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
+      if (!error && output[1] > STDERR_FILENO)
+        error = posix_spawn_file_actions_addclose(&actions, output[1]);
+      if (!error) error = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+      posix_spawn_file_actions_destroy(&actions);
+    }
+    close(output[1]);
+    if (error) close(output[0]);
+  }
+  if (error) fprintf(stderr, "gtiup: %s: %s\n", argv[0], strerror(error));
+  free(argv);
+  if (error) return 1;
+  if (!verbose) return wait_stage(pid, output[0], stage);
+  int status;
+  while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 1;
+  return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
 /* TLS output is copied immediately by GTI. Codes: 1 spawn/io, 2 timeout,
    3 oversized/embedded-NUL output, 4 unsuccessful termination. */
 const char *manager_probe_version(const char *path, int *error) {

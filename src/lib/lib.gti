@@ -953,6 +953,7 @@ export namespace gtiup::lib {
   list [-v|--verbose] | show | which gti|gti_lsp | gc
   run CHANNEL|NAME gti|gti_lsp [ARGS...]
 Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N (preview is retired)
+Use --verbose to stream source build output instead of stage timings.
 Source builds run code from GitHub. Only install and update trusted revisions.
 Linked toolchains: an existing install prefix registered with gtiup link; never updated or deleted by gtiup
 Project selection: nearest gti-toolchain or gti-toolchain.toml; override: GTIUP_TOOLCHAIN or gti +CHANNEL
