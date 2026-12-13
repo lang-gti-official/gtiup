@@ -13,6 +13,7 @@ export extern "C" {
   c_int manager_lock_open(c_string path);
   c_int flock(c_int fd, c_int operation);
   c_int manager_lock_exclusive(c_int fd);
+  int64_t manager_allocated_bytes(c_string path);
   c_int manager_staged_open(c_string path);
   c_long manager_write_retry(c_int fd, const uint8_t* buffer, c_size_t count);
   // Returned text is valid until the next hash on this thread; copy immediately.
