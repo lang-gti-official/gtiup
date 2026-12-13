@@ -736,11 +736,77 @@ install(FILES VERSION DESTINATION lib RENAME libgti_runtime.a COMPONENT gti_tool
         target = self.installed_prefix()
         outside = self.prefix()
         self.command('link', 'dev', outside)
-        self.command('delete', 'dev')
+        self.assertIn(str(outside), self.command('delete', 'dev').stdout)
+        self.assertIn('gtiup link', self.command('delete', 'dev', '--purge', code=1).stderr)
         self.assertTrue((outside / 'bin/gti').exists())
         self.command('delete', 'nightly')
         self.assertFalse(target.exists())
         self.command('delete', 'missing', code=1)
+
+    def test_purge_link(self):
+        prefix = self.prefix('user/.local/share/gti/linked/dev/build')
+        outside = self.prefix('external')
+        (prefix / 'share').mkdir()
+        (prefix / 'share/data').symlink_to(outside, target_is_directory=True)
+        self.command('link', 'dev', prefix)
+        self.command('delete', 'dev', '--purge')
+        self.assertFalse(prefix.exists())
+        self.assertTrue(prefix.parent.is_dir())
+        self.assertTrue((outside / 'bin/gti').exists())
+        self.assertNotIn('dev', self.settings()['toolchains'])
+
+    def test_purge_refuses_unsafe_paths_and_shared_prefixes(self):
+        prefix = self.prefix('user/.local/share/gti/linked/build')
+        alias = prefix.parent / 'alias'
+        alias.symlink_to(prefix, target_is_directory=True)
+        external = self.prefix('external')
+        self.command('link', 'dev', prefix)
+        self.command('link', 'alias', alias)
+        self.command('link', 'external', external)
+        before = self.state_bytes()
+        for name in ('dev', 'alias', 'external', '--all', '--all-except-channels'):
+            self.command('delete', name, '--purge', code=1)
+            self.assertEqual(before, self.state_bytes())
+        self.command('unlink', 'alias')
+        for extra in ('notes', 'bin/other'):
+            path = prefix / extra
+            path.write_text('preserve')
+            self.command('delete', 'dev', '--purge', code=1)
+            self.assertEqual(path.read_text(), 'preserve')
+            path.unlink()
+        self.command('default', 'dev')
+        self.command('delete', 'dev', '--purge', code=1)
+        self.assertEqual(self.settings()['default'], 'dev')
+        self.assertTrue((prefix / 'bin/gti').exists())
+
+    def test_gc_preview_and_totals(self):
+        self.assertIn('Would reclaim 0 bytes', self.command('gc', '--dry-run').stdout)
+        self.release()
+        self.command('install', 'nightly')
+        self.command('delete', 'nightly', '--purge', code=1)
+        store = self.home / 'toolchains'
+        external = self.prefix('outside')
+        total = 0
+        for name in ('tip-00000', 'nightly-aaaaa'):
+            stale = store / name
+            (stale / 'lib').mkdir(parents=True)
+            (stale / 'lib/data').write_bytes(os.urandom(16384))
+            (stale / 'link').symlink_to(external, target_is_directory=True)
+            (stale / 'shared').hardlink_to(external / 'bin/gti')
+            total += sum(p.lstat().st_blocks * 512 for p in
+                         (stale, stale / 'lib', stale / 'lib/data', stale / 'link'))
+        before = self.state_bytes()
+        self.command('gc', '--bad', code=1)
+        preview = self.command('gc', '--dry-run').stdout
+        self.assertIn(f'Would reclaim {total} bytes', preview)
+        self.assertEqual(preview.count('Would remove '), 2)
+        self.assertEqual(self.state_bytes(), before)
+        self.assertTrue(stale.is_dir())
+        result = self.command('gc').stdout
+        self.assertIn(f'Reclaimed {total} bytes', result)
+        self.assertFalse(stale.exists())
+        self.assertTrue((external / 'bin/gti').exists())
+        self.assertIn('Reclaimed 0 bytes', self.command('gc').stdout)
 
     def test_gc_only_removes_unreferenced_managed_directories(self):
         self.release()

@@ -20,6 +20,15 @@
 #include <time.h>
 #include <unistd.h>
 
+/* st_blocks uses 512-byte units on macOS and Linux. Leave shared files
+   out of the estimate because other links may survive collection. */
+int64_t manager_allocated_bytes(const char *path) {
+  struct stat info;
+  if (lstat(path, &info) || info.st_blocks < 0 || info.st_blocks > INT64_MAX / 512) return -1;
+  if (!S_ISDIR(info.st_mode) && info.st_nlink > 1) return 0;
+  return (int64_t)info.st_blocks * 512;
+}
+
 struct manager_reader { struct archive *archive; struct archive_entry *entry; int fd; };
 void manager_archive_close(int64_t handle) {
   struct manager_reader *r = (struct manager_reader *)(intptr_t)handle;

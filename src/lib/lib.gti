@@ -946,18 +946,20 @@ export namespace gtiup::lib {
   update [-v|--verbose] CHANNEL [lsp]
   update [-v|--verbose] NAME  (source builds include the LSP)
   delete CHANNEL|NAME  (reclaim unshared managed files)
+  delete NAME --purge  (remove a dedicated linked install under ~/.local/share/gti/linked/)
   delete --all [--dry-run]  (remove all toolchains and clear the default)
   delete --all-except-channels [--dry-run]  (keep tip, nightly, stable, beta and legacy preview)
   uninstall CHANNEL|NAME  (keep files until gc)
   default CHANNEL|NAME
   link NAME PREFIX | unlink NAME
   update lsp [CHANNEL]
-  list [-v|--verbose] | show | which gti|gti_lsp | gc
+  list [-v|--verbose] | show | which gti|gti_lsp
+  gc [--dry-run]  (reclaim unused managed builds or preview estimated savings)
   run CHANNEL|NAME gti|gti_lsp [ARGS...]
 Channels: tip, nightly, beta, stable, X.Y.Z, X.Y.Z-beta.N (preview is retired)
 Use --verbose to stream source build output instead of stage timings.
 Source builds run code from GitHub. Only install and update trusted revisions.
-Linked toolchains: an existing install prefix registered with gtiup link; never updated or deleted by gtiup
+Linked toolchains: an existing install prefix registered with gtiup link; files retained unless explicitly purged
 Project selection: nearest gti-toolchain or gti-toolchain.toml; override: GTIUP_TOOLCHAIN or gti +CHANNEL
 )help";
     std::print("gtiup ");

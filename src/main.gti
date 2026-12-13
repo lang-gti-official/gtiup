@@ -1,5 +1,6 @@
 import std;
 import std.set;
+import "native/native.gti";
 import gtiup.lib;
 import gtiup.lib.manager;
 import gtiup.lib.lock;
@@ -109,10 +110,64 @@ expected<bool, std::string> reclaimable(fs::path& store, std::string& name, std:
   return true;
 }
 
-expected<void, std::string> uninstall(up::Manager& manager, std::string& channel, bool reclaim) {
+// Only explicitly named, dedicated linked installs can be purged. Never
+// follow a redirected prefix or let one registration destroy another.
+expected<void, std::string> purge_link(up::Manager& manager, std::json::object& state, std::string& name) {
+  auto& record = state.at("toolchains").at(name);
+  if (!record.contains("linked")) {
+    return unexpected(std::string("--purge requires a linked toolchain; use delete NAME for managed builds"));
+  }
+  auto base = up::env("HOME");
+  if (!base || !base.value() || base.value().value().empty()) {
+    return unexpected(std::string("HOME must be set to purge linked installs"));
+  }
+  auto home = ?checked(fs::canonical(fs::path(base.value().value().view())));
+  auto allowed = home / fs::path(".local/share/gti/linked");
+  auto prefix = fs::path(record.at("linked").as_string().view());
+  auto root = ?checked(fs::canonical(prefix));
+  auto manager_home = ?checked(fs::canonical(manager.home));
+  if (root.view() != prefix.view() || root.view() == allowed.view() || !up::contains(allowed, root)
+      || up::contains(root, manager_home) || up::contains(manager_home, root)) {
+    return unexpected(std::string("purge requires a dedicated, non-symlink install under ~/.local/share/gti/linked/"));
+  }
+  for (auto& item : state.at("toolchains").as_object()) {
+    if (item.first == name || !item.second.contains("linked")) { continue; }
+    auto other = fs::path(item.second.at("linked").as_string().view());
+    if (!(?checked(fs::exists(other)))) { continue; }
+    auto real = ?checked(fs::canonical(other));
+    if (up::contains(root, real) || up::contains(real, root)) {
+      return unexpected(std::format("cannot purge a prefix shared with {}", item.first));
+    }
+  }
+  std::string compiler = "gti";
+  auto binary = ?checked(up::Manager::linked_tool(root, compiler, name));
+  auto entries = ?checked(fs::directory_entries(root));
+  for (auto& entry : entries) {
+    auto part = entry.filename().string();
+    if ((part != "bin" && part != "include" && part != "lib" && part != "share")
+        || (?checked(fs::is_symlink(entry))) || !(?checked(fs::is_directory(entry)))) {
+      return unexpected(std::format("refusing to purge unexpected entry {}", part));
+    }
+  }
+  auto programs = ?checked(fs::directory_entries(root / fs::path("bin")));
+  for (auto& program : programs) {
+    auto part = program.filename().string();
+    if ((part != "gti" && part != "gti_lsp") || (?checked(fs::is_symlink(program)))
+        || !(?checked(fs::is_regular_file(program)))) {
+      return unexpected(std::format("refusing to purge unexpected program {}", part));
+    }
+  }
+  ?checked(fs::remove_all(root));
+  return;
+}
+
+expected<void, std::string> uninstall(up::Manager& manager, std::string& channel, bool reclaim, bool purge) {
   auto lock = ?checked(up::Lock::Create(manager.home));
   mut auto state = ?checked(manager.state());
   if (!state.at("toolchains").contains(channel)) {
+    if (purge) {
+      return unexpected(std::string("no registered prefix to purge; verify the install path and register it again with gtiup link NAME PREFIX"));
+    }
     return unexpected(std::string("toolchain is not installed"));
   }
   if (state.at("default").is_string() && state.at("default").as_string() == channel) {
@@ -120,12 +175,16 @@ expected<void, std::string> uninstall(up::Manager& manager, std::string& channel
   }
   auto store = manager.home / fs::path("toolchains");
   mut std::string remove{};
+  mut std::string retained_link{};
   {
     auto& record = state.at("toolchains").at(channel);
-    if (record.contains("linked")) {
+    if (purge) {
+      ?purge_link(manager, state, channel);
+    } else if (record.contains("linked")) {
       if (!reclaim) {
         return unexpected(std::format("{} is a linked toolchain; remove it with gtiup unlink {}", channel, channel));
       }
+      retained_link = record.at("linked").as_string().clone();
     } else if (reclaim) {
       if (!record.contains("directory") || !record.at("directory").is_string() || (?checked(fs::is_symlink(store)))) {
         return unexpected(std::string("unsafe toolchain store or directory"));
@@ -136,7 +195,11 @@ expected<void, std::string> uninstall(up::Manager& manager, std::string& channel
   }
   state.at_mut("toolchains").as_object_mut().erase(channel.view());
   ?checked(manager.save(state));
-  if (!remove.empty()) {
+  if (purge) {
+    std::println("Purged linked toolchain {}", channel);
+  } else if (!retained_link.empty()) {
+    std::println("Removed registration for {}; files retained at {}", channel, retained_link);
+  } else if (!remove.empty()) {
     ?checked(fs::remove_all(store / fs::path(remove.view())));
     std::println("Deleted {} ({})", channel, remove);
   } else {
@@ -205,20 +268,36 @@ expected<void, std::string> delete_many(up::Manager& manager, bool keep_channels
   return;
 }
 
-expected<void, std::string> collect(up::Manager& manager) {
+expected<uint64_t, std::string> allocated_bytes(fs::path& entry) {
+  auto text = entry.string();
+  auto bytes = manager_allocated_bytes(text.c_string());
+  if (bytes < 0) { return unexpected(std::format("cannot measure {}", text)); }
+  mut uint64_t total = uint64_t(bytes);
+  if (!(?checked(fs::is_symlink(entry))) && (?checked(fs::is_directory(entry)))) {
+    auto children = ?checked(fs::directory_entries(entry));
+    for (auto& child : children) { total += ?allocated_bytes(child); }
+  }
+  return total;
+}
+
+expected<void, std::string> collect(up::Manager& manager, bool dry_run) {
   auto lock = ?checked(up::Lock::Create(manager.home));
   auto state = ?checked(manager.state());
   auto store = manager.home / fs::path("toolchains");
   if (?checked(fs::is_symlink(store))) { return unexpected(std::string("unsafe toolchain store")); }
-  if (!(?checked(fs::exists(store)))) { return; }
-  auto entries = ?checked(fs::directory_entries(store));
-  for (auto& entry : entries) {
-    auto name = entry.filename().string();
-    if (?reclaimable(store, name, state, "")) {
-      ?checked(fs::remove_all(entry));
-      std::println("Removed {}", name);
+  mut uint64_t total = 0;
+  if (?checked(fs::exists(store))) {
+    auto entries = ?checked(fs::directory_entries(store));
+    for (auto& entry : entries) {
+      auto name = entry.filename().string();
+      if (!(?reclaimable(store, name, state, ""))) { continue; }
+      auto bytes = ?allocated_bytes(entry);
+      if (!dry_run) { ?checked(fs::remove_all(entry)); }
+      total += bytes;
+      std::println("{} {} ({} bytes)", dry_run ? "Would remove" : "Removed", name, bytes);
     }
   }
+  std::println("{} {} bytes ({} MiB estimated)", dry_run ? "Would reclaim" : "Reclaimed", total, total / uint64_t(1048576));
   return;
 }
 
@@ -274,12 +353,15 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     }
     return checked(manager.update_lsp(args.size() == std::size_t(3) ? args[std::size_t(2)].clone() : std::string("")));
   }
+  if (command == "delete" && args.size() == 3 && !args[1].starts_with("--") && args[2] == "--purge") {
+    return uninstall(manager, args[1], true, true);
+  }
   if (command == "delete" && (args.size() != 2 || args[1].starts_with("--"))) {
     bool dry_run = args.size() == 3 && args[2] == "--dry-run";
     if ((args.size() == 2 || dry_run) && (args[1] == "--all" || args[1] == "--all-except-channels")) {
       return delete_many(manager, args[1] == "--all-except-channels", dry_run);
     }
-    return unexpected(std::string("usage: gtiup delete NAME | (--all | --all-except-channels) [--dry-run]"));
+    return unexpected(std::string("usage: gtiup delete NAME [--purge] | (--all | --all-except-channels) [--dry-run]"));
   }
   if (command == "install" || command == "update" || command == "default" || command == "uninstall" || command == "delete") {
     mut bool verbose = false;
@@ -331,7 +413,7 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     if (command == "default") {
       return choose_default(manager, channel);
     }
-    return uninstall(manager, channel, command == "delete");
+    return uninstall(manager, channel, command == "delete", false);
   }
   if (command == "link") {
     if (args.size() != std::size_t(3)) {
@@ -418,8 +500,8 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
     }
     return;
   }
-  if (command == "gc" && args.size() == std::size_t(1)) {
-    return collect(manager);
+  if (command == "gc" && (args.size() == 1 || (args.size() == 2 && args[1] == "--dry-run"))) {
+    return collect(manager, args.size() == 2);
   }
   return unexpected(std::string("unknown command or invalid arguments; use gtiup --help"));
 }

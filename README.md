@@ -245,6 +245,7 @@ gtiup list                    # first field is the name, (default) marks the def
 gtiup default tip             # if the one being removed is currently the default
 gtiup delete pr996            # remove the name and its unshared managed prefix
 gtiup uninstall development  # remove a managed name but keep its files until gc
+gtiup gc --dry-run            # preview unused managed builds and estimated savings
 gtiup gc                      # reclaim old builds left by updates or uninstall
 ```
 
@@ -252,6 +253,30 @@ Close running compilers and language servers using those versions before
 `delete` or `gc`. Deleting a linked name only forgets the registration.
 Shared installs stay on disk while another name still uses them. Use
 `gtiup unlink NAME` to explicitly unregister a linked toolchain.
+
+Both GC modes list each eligible build and report a total based on allocated
+filesystem blocks. The estimate skips multiply linked files and never follows
+symlinks. Compression, snapshots, open files and shared blocks can affect the
+change in available space. GC leaves external linked installs alone.
+
+### Purge a dedicated linked install
+
+Use `gtiup delete NAME --purge` **instead of** ordinary delete to permanently
+remove the entire linked prefix and its registration. Check the path in
+`gtiup list` first. If you already unregistered the name, verify the original
+directory and link it again before purging it.
+
+```sh
+gtiup link old-build ~/.local/share/gti/linked/old-build
+gtiup delete old-build --purge
+```
+
+This requires a single non-default linked install under
+`~/.local/share/gti/linked/`. Redirected paths, overlapping registrations,
+unexpected top-level entries and extra programs in `bin` are refused.
+Everything inside the accepted install directories (`bin`, `include`, `lib`,
+`share`) is removed, so keep unrelated files elsewhere. Bulk deletion never
+purges linked files.
 
 ### Delete multiple toolchains
 
@@ -294,8 +319,8 @@ one, as regular files inside the prefix so the compiler finds its own
 `.`, `_` or `-`; channel and version names are reserved. A linked toolchain is
 selected like any other (`gtiup default`, `gti +NAME`, `gtiup run`,
 `GTIUP_TOOLCHAIN`, project files), and is used in place: reinstall into the
-prefix to update it. gtiup never downloads, updates, garbage-collects or deletes
-a linked toolchain; `install`, `update` and `uninstall` refuse its name. Running
+prefix to update it. Only explicit single-name `delete NAME --purge` can remove
+linked files. GC leaves them alone, and `install`, `update` and `uninstall` refuse its name. Running
 `gtiup link` again with the same name replaces the prefix.
 
 ## Retired preview channel
