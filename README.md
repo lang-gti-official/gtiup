@@ -253,6 +253,28 @@ Close running compilers and language servers using those versions before
 Shared installs stay on disk while another name still uses them. Use
 `gtiup unlink NAME` to explicitly unregister a linked toolchain.
 
+### Delete multiple toolchains
+
+Preview the registrations and directories that would be removed before
+running either command without `--dry-run`.
+
+```sh
+gtiup delete --all-except-channels --dry-run
+gtiup delete --all --dry-run
+```
+
+- `gtiup delete --all-except-channels` keeps `tip`, `nightly`, `beta`, `stable`
+  and any existing legacy `preview` registration. It removes named PR, branch
+  and commit builds, explicit versions such as `v0.494.0`, and local links.
+- `gtiup delete --all` removes every toolchain registration. The manager and
+  its proxies stay installed.
+
+Both commands clear the default if it is removed. Select a new default with
+`gtiup default tip` when needed. Neither command edits project selection files.
+A directory shared by several selected names is deleted once. Directories
+still used by a retained channel and targets of local links are preserved.
+Use `gtiup gc` separately for stale managed builds left by earlier updates.
+
 ## Use a local build
 
 With gtiup 0.5.0 or later, register a GTI build you installed yourself as a
