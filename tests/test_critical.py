@@ -528,6 +528,102 @@ install(FILES VERSION DESTINATION lib RENAME libgti_runtime.a COMPONENT gti_tool
         self.assertRegex(output, rb'Configuring GTI\.\.\. 0s\rgtiup: Configuring GTI\.\.\. [1-9]\d*s')
         self.assertIn(b'Installed dev', result.stdout)
 
+    def test_bulk_delete_empty_and_link_only(self):
+        for option in ('--all', '--all-except-channels'):
+            self.assertIn('No matching', self.command('delete', option).stdout)
+            self.assertIsNone(self.state_bytes())
+        external = self.prefix()
+        self.command('link', 'local', external)
+        self.command('default', 'local')
+        self.command('delete', '--all')
+        self.assertIsNone(self.settings()['default'])
+        self.assertEqual(self.settings()['toolchains'], {})
+        self.assertTrue((external / 'bin/gti').is_file())
+
+    def test_bulk_delete_except_channels(self):
+        self.release(tag='tip')
+        self.command('default', 'tip')
+        self.release(tag='v1.2.3')
+        self.command('install', '1.2.3')
+        kept = self.installed_prefix('tip')
+        pinned = self.installed_prefix('v1.2.3')
+        external = self.prefix()
+        self.command('link', 'dev', external)
+        state = self.settings()
+        records = state['toolchains']
+        # A versioned selection can share an install with a channel.
+        records['stable'] = records['v1.2.3']
+        for name in ('beta', 'nightly', 'preview'):
+            records[name] = records['tip']
+        (self.home / 'settings.json').write_bytes(encoded(state))
+        before = self.state_bytes()
+        preview = self.command('delete', '--all-except-channels', '--dry-run').stdout
+        self.assertIn('Would unregister v1.2.3', preview)
+        self.assertIn('Would unlink dev', preview)
+        self.assertNotIn('Would delete', preview)
+        self.assertEqual(self.state_bytes(), before)
+        self.command('delete', '--all-except-channels')
+        self.assertEqual(set(self.settings()['toolchains']), {'tip', 'nightly', 'beta', 'stable', 'preview'})
+        self.assertEqual(self.settings()['default'], 'tip')
+        self.assertTrue(kept.is_dir() and pinned.is_dir())
+        self.assertTrue((external / 'bin/gti').is_file())
+        self.assertIn('No matching', self.command('delete', '--all-except-channels').stdout)
+        self.command('delete', '--all')
+        self.assertFalse(kept.exists() or pinned.exists())
+        self.assertEqual(self.settings()['toolchains'], {})
+        self.assertIsNone(self.settings()['default'])
+        self.assertIn('No matching', self.command('delete', '--all').stdout)
+
+    def test_bulk_delete_shared_source_and_default(self):
+        installed = self.bootstrap()
+        commit = self.source_repo()
+        sha = commit('1.2.3')
+        self.command('install', 'pr996', '--pr', '996')
+        self.command('install', 'pinned', '--commit', sha)
+        self.command('default', 'pr996')
+        shared = self.installed_prefix('pinned')
+        before = self.state_bytes()
+        plan = self.command('delete', '--all', '--dry-run').stdout
+        self.assertEqual(plan.count('Would delete ' + shared.name), 1)
+        self.assertIn('Would clear default', plan)
+        self.assertEqual(self.state_bytes(), before)
+        self.assertTrue(shared.is_dir())
+        self.command('delete', '--all-except-channels')
+        self.assertFalse(shared.exists())
+        self.assertTrue(installed.is_file())
+        self.assertEqual(self.settings()['toolchains'], {})
+        self.assertIsNone(self.settings()['default'])
+
+    def test_bulk_delete_protects_links_and_unrelated_files(self):
+        self.release()
+        self.command('default', 'nightly')
+        directory = self.installed_prefix()
+        self.command('link', 'local', directory)
+        unrelated = directory.parent / ('tip-' + 'a' * 64)
+        unrelated.mkdir()
+        self.command('delete', '--all')
+        self.assertEqual(self.settings()['toolchains'], {})
+        self.assertTrue((directory / 'bin/gti').is_file())
+        self.assertTrue(unrelated.is_dir())
+
+    def test_bulk_delete_rejects_ambiguous_arguments_and_unsafe_store(self):
+        self.release()
+        self.command('default', 'nightly')
+        prefix = self.installed_prefix()
+        before = self.state_bytes()
+        for args in [(), ('--all', 'nightly'), ('--all', '--all-except-channels'),
+                     ('--all-except-channels', '--all'), ('--all', '--dry-rn'),
+                     ('--all', '--dry-run', 'nightly'), ('--dry-run',), ('--al',)]:
+            self.command('delete', *args, code=1)
+            self.assertEqual(self.state_bytes(), before)
+            self.assertTrue(prefix.is_dir())
+        outside = self.root / 'outside'
+        prefix.parent.rename(outside)
+        prefix.parent.symlink_to(outside, target_is_directory=True)
+        self.command('delete', '--all', code=1)
+        self.assertEqual(self.state_bytes(), before)
+        self.assertTrue((outside / prefix.name / 'bin/gti').is_file())
+
     def test_source_lifecycle(self):
         self.bootstrap()
         commit = self.source_repo()

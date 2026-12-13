@@ -946,6 +946,8 @@ export namespace gtiup::lib {
   update [-v|--verbose] CHANNEL [lsp]
   update [-v|--verbose] NAME  (source builds include the LSP)
   delete CHANNEL|NAME  (reclaim unshared managed files)
+  delete --all [--dry-run]  (remove all toolchains and clear the default)
+  delete --all-except-channels [--dry-run]  (keep tip, nightly, stable, beta and legacy preview)
   uninstall CHANNEL|NAME  (keep files until gc)
   default CHANNEL|NAME
   link NAME PREFIX | unlink NAME

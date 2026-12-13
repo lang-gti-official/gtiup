@@ -1,4 +1,5 @@
 import std;
+import std.set;
 import gtiup.lib;
 import gtiup.lib.manager;
 import gtiup.lib.lock;
@@ -144,6 +145,66 @@ expected<void, std::string> uninstall(up::Manager& manager, std::string& channel
   return;
 }
 
+// Plan against one locked snapshot. Remove managed registrations in memory
+// first so two selected names sharing a build can release it together. Keep
+// links in the ownership check even when their registrations will be removed.
+expected<void, std::string> delete_many(up::Manager& manager, bool keep_channels, bool dry_run) {
+  auto lock = ?checked(up::Lock::Create(manager.home));
+  mut auto state = ?checked(manager.state());
+  auto store = manager.home / fs::path("toolchains");
+  mut std::vector<std::string> managed{};
+  mut std::vector<std::string> links{};
+  mut std::set<std::string> directories{};
+  mut bool clear_default = false;
+  for (auto& item : state.at("toolchains").as_object()) {
+    if (keep_channels && up::is_channel(item.first)) { continue; }
+    if (state.at("default").is_string() && state.at("default").as_string() == item.first) {
+      clear_default = true;
+    }
+    if (item.second.contains("linked")) {
+      links.push_back(item.first.clone());
+    } else {
+      if (!item.second.contains("directory") || !item.second.at("directory").is_string()) {
+        return unexpected(std::string("invalid toolchain directory in settings"));
+      }
+      managed.push_back(item.first.clone());
+      directories.insert(item.second.at("directory").as_string().clone());
+    }
+  }
+  if (managed.empty() && links.empty()) {
+    std::println("No matching toolchains");
+    return;
+  }
+  if (!managed.empty() && (?checked(fs::is_symlink(store)))) {
+    return unexpected(std::string("unsafe toolchain store"));
+  }
+  for (auto& name : managed) {
+    state.at_mut("toolchains").as_object_mut().erase(name.view());
+  }
+  mut std::vector<std::string> remove{};
+  for (auto& directory : directories) {
+    if (?reclaimable(store, directory, state, "")) { remove.push_back(directory.clone()); }
+  }
+  for (auto& name : links) {
+    state.at_mut("toolchains").as_object_mut().erase(name.view());
+  }
+  if (clear_default) { state.set("default", std::json::value()); }
+  // Publish once before touching files. A failed save leaves every build intact.
+  if (!dry_run) { ?checked(manager.save(state)); }
+  for (auto& name : managed) {
+    std::println("{} {}", dry_run ? "Would unregister" : "Unregistered", name);
+  }
+  for (auto& name : links) {
+    std::println("{} {} (files retained)", dry_run ? "Would unlink" : "Unlinked", name);
+  }
+  if (clear_default) { std::println("{}", dry_run ? "Would clear default" : "Cleared default"); }
+  for (auto& directory : remove) {
+    if (!dry_run) { ?checked(fs::remove_all(store / fs::path(directory.view()))); }
+    std::println("{} {}", dry_run ? "Would delete" : "Deleted", directory);
+  }
+  return;
+}
+
 expected<void, std::string> collect(up::Manager& manager) {
   auto lock = ?checked(up::Lock::Create(manager.home));
   auto state = ?checked(manager.state());
@@ -212,6 +273,13 @@ expected<void, std::string> dispatch(std::vector<std::string>& argv) {
       return unexpected(std::string("usage: gtiup update lsp [CHANNEL]"));
     }
     return checked(manager.update_lsp(args.size() == std::size_t(3) ? args[std::size_t(2)].clone() : std::string("")));
+  }
+  if (command == "delete" && (args.size() != 2 || args[1].starts_with("--"))) {
+    bool dry_run = args.size() == 3 && args[2] == "--dry-run";
+    if ((args.size() == 2 || dry_run) && (args[1] == "--all" || args[1] == "--all-except-channels")) {
+      return delete_many(manager, args[1] == "--all-except-channels", dry_run);
+    }
+    return unexpected(std::string("usage: gtiup delete NAME | (--all | --all-except-channels) [--dry-run]"));
   }
   if (command == "install" || command == "update" || command == "default" || command == "uninstall" || command == "delete") {
     mut bool verbose = false;
